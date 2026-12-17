@@ -51,7 +51,7 @@
           "OrchestrationAIAgentConfiguration": {
             "AgentAssistanceAgentVersionArn": {
               "useAIAgentDropdown": true,
-              "aiAgentName": "CustomerSupportAgent"
+              "aiAgentName": "${AI_AGENT_NAME}"
             }
           }
         },
@@ -59,7 +59,7 @@
           "SetContactData": "Connect assistant-a4JCzGtCzO"
         },
         "useAIAgentDropdown": true,
-        "aiAgentName": "CustomerSupportAgent"
+        "aiAgentName": "${AI_AGENT_NAME}"
       },
       "Connect assistant-a4JCzGtCzO": {
         "position": {
@@ -112,12 +112,19 @@
         "isFriendlyName": true,
         "parameters": {
           "QueueId": {
-            "displayName": "Escalation Queue"
+            "displayName": "${ESCALATION_QUEUE_NAME}"
           }
         },
         "queue": {
-          "text": "Escalation Queue"
+          "text": "${ESCALATION_QUEUE_NAME}"
         }
+      },
+      "Transfer to queue": {
+        "position": {
+          "x": 1440,
+          "y": 1176.8
+        },
+        "isFriendlyName": true
       },
       "Get customer input": {
         "position": {
@@ -128,9 +135,9 @@
         "parameters": {
           "LexV2Bot": {
             "AliasArn": {
-              "displayName": "Prod",
+              "displayName": "${LEX_BOT_ALIAS_NAME}",
               "useLexBotDropdown": true,
-              "lexV2BotName": "AgenticConnectBot"
+              "lexV2BotName": "${LEX_BOT_NAME}"
             }
           }
         },
@@ -142,7 +149,7 @@
           "x-amz-lex:audio:max-length-ms:*:*": false
         },
         "useLexBotDropdown": true,
-        "lexV2BotName": "AgenticConnectBot",
+        "lexV2BotName": "${LEX_BOT_NAME}",
         "lexV2BotAliasName": "Prod",
         "conditionMetadata": []
       },
@@ -209,7 +216,7 @@
         "isFriendlyName": true,
         "parameters": {
           "LambdaFunctionARN": {
-            "displayName": "ConnectStack-ConnectPatternFuncUpdateSessionData82-guZ0N1Iizf71"
+            "displayName": "${SESSION_DATA_UPDATER_FUNC_NAME}"
           },
           "LambdaInvocationAttributes": {
             "language_name": {
@@ -267,10 +274,13 @@
         "isFriendlyName": true,
         "parameters": {
           "LambdaFunctionARN": {
-            "displayName": "AgenticConnectStack-ConnectPatternFuncExtractCount-7MjvWkfuQ8YG"
+            "displayName": "${COUNTRY_CODE_EXTRACTOR_FUNC_NAME}"
           }
         },
-        "dynamicMetadata": {}
+        "dynamicMetadata": {
+          "supported_country_codes": false,
+          "fallback_country_code": false
+        }
       },
       "Set logging": {
         "position": {
@@ -402,8 +412,26 @@
       "Identifier": "Escalate",
       "Type": "UpdateContactTargetQueue",
       "Transitions": {
-        "NextAction": "Disconnect 2",
+        "NextAction": "Transfer to queue",
         "Errors": [
+          {
+            "NextAction": "Play error message 2",
+            "ErrorType": "NoMatchingError"
+          }
+        ]
+      }
+    },
+    {
+      "Parameters": {},
+      "Identifier": "Transfer to queue",
+      "Type": "TransferContactToQueue",
+      "Transitions": {
+        "NextAction": "Play error message 2",
+        "Errors": [
+          {
+            "NextAction": "Play error message 2",
+            "ErrorType": "QueueAtCapacity"
+          },
           {
             "NextAction": "Play error message 2",
             "ErrorType": "NoMatchingError"
@@ -417,13 +445,7 @@
         "LexV2Bot": {
           "AliasArn": "${LEX_BOT_ALIAS_ARN}"
         },
-        "LexSessionAttributes": {
-          "x-amz-lex:q-in-connect:ai-agent-arn": "${AI_AGENT_VERSION_ARN}",
-          "x-amz-lex:q-in-connect:session-arn": "$.Wisdom.SessionArn",
-          "x-amz-lex:audio:start-timeout-ms:*:*": "5000",
-          "x-amz-lex:audio:end-timeout-ms:*:*": "1500",
-          "x-amz-lex:audio:max-length-ms:*:*": "30000"
-        }
+        "LexSessionAttributes": "${LEX_SESSION_ATTRS}"
       },
       "Identifier": "Get customer input",
       "Type": "ConnectParticipantWithLexBot",
@@ -613,6 +635,7 @@
         "LambdaFunctionARN": "${COUNTRY_CODE_EXTRACTOR_FUNC_ARN}",
         "InvocationTimeLimitSeconds": "8",
         "InvocationType": "SYNCHRONOUS",
+        "LambdaInvocationAttributes": "${COUNTRY_CODE_ATTRS}",
         "ResponseValidation": {
           "ResponseType": "STRING_MAP"
         }

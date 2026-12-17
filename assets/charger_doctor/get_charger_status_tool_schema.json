@@ -1,0 +1,55 @@
+[
+  {
+    "name": "GET_CHARGER_STATUS",
+    "description": "Reads the live state of the customer's charger: whether it is ready, charging or stopped by an error, and the error code if there is one. Call this tool as soon as the customer reports a problem with their charger, and again after a restart to verify the result. Do NOT ask the customer for the error code before calling it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "customer_address": {
+          "type": "string",
+          "description": "Customer's address used to initiate the flow – mobile phone."
+        }
+      },
+      "required": [
+        "customer_address"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "FOUND if the charger was read, LOOKUP_ERROR if it could not be read."
+        },
+        "charger_id": {
+          "type": "string",
+          "description": "Identifier of the charger."
+        },
+        "model": {
+          "type": "string",
+          "description": "Charger model."
+        },
+        "state": {
+          "type": "string",
+          "description": "READY, CHARGING or ERROR."
+        },
+        "error_code": {
+          "type": "string",
+          "description": "Error code shown by the charger, such as E008, or NONE."
+        },
+        "firmware_version": {
+          "type": "string",
+          "description": "Installed firmware version."
+        },
+        "last_seen": {
+          "type": "string",
+          "description": "Last time the charger reported, in ISO 8601 format (UTC)."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Error description when status is LOOKUP_ERROR."
+        }
+      }
+    }
+  }
+]

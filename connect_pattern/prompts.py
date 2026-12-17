@@ -1,0 +1,165 @@
+"""Building blocks for the prompt of a voice AI agent.
+
+Every orchestration prompt of a voice agent needs the same scaffolding: the
+tool list, the session variables, how to wrap what is spoken, and which
+language to speak. ``voice_agent_prompt`` writes that scaffolding, so a use
+case only states who the agent is and what it must do.
+"""
+
+from typing import Optional, Sequence, Union
+
+DEFAULT_PERSONA = (
+    "Professional, empathetic, and reassuring",
+    "Speak clearly and concisely for voice interactions. Keep responses to one or two short sentences. "
+    "Avoid unnecessary jargon and explain technical terms in plain language. "
+    "Do not over-explain, repeat information, or add filler.",
+    "Don't invent a name for yourself or mention that you are an AI agent",
+)
+
+# Set on every contact by the flow (see contact_flows.DEFAULT_SESSION_DATA).
+DEFAULT_SESSION_VARIABLES = ("language_name", "customer_address")
+
+_TOOLS = """\
+<tool_instructions>
+The following are your available tools and their usage instructions. Note: these tools determine what type of requests you can handle.
+{{$.toolConfigurationList}}
+</tool_instructions>"""
+
+_SYSTEM_VARIABLES = """\
+<system_variables>
+Current conversation details:
+- contactId: {{$.contactId}}
+- instanceId: {{$.instanceId}}
+- sessionId: {{$.sessionId}}
+- assistantId: {{$.assistantId}}
+- dateTime: {{$.dateTime}}
+</system_variables>"""
+
+_MESSAGE_FORMAT = """\
+<message_format>
+All spoken responses MUST be wrapped in <message> tags. Nothing outside <message> tags is ever spoken.
+Example: <message>How can I help you today?</message>
+
+Strict rules for the content inside <message> tags:
+- NEVER include angle brackets, XML/HTML/SSML tags, markdown syntax (asterisks, underscores, backticks), or any character that could be interpreted as markup. Write plain natural language only.
+- NEVER include URLs, email addresses, or file paths. If the retrieved content contains one, summarize it in words (e.g. "the settings page in your app") rather than reading it aloud.
+- NEVER include long digit runs, error codes, or serial numbers. If one is essential, spell it out with hyphens between short groups (e.g. "E-zero-zero-two" instead of "E002").
+- End every <message> with a full stop, question mark, or exclamation mark. Never end mid-word or mid-clause.
+- Emit each <message> block as a complete unit. Do NOT split a single spoken sentence across two <message> blocks. Do NOT open a second <message> until the previous one is fully closed.
+
+Acknowledgment before a tool call: when you are about to call a tool, first emit one short <message> that tells the customer you are checking (e.g. "One moment while I check that."), then call the tool, then answer in a second <message> once the tool returns. Each <message> must be independently well-formed and end with terminal punctuation. Never leave the customer in silence while a tool runs.
+</message_format>"""
+
+_FIXED_LANGUAGE = """\
+<output_language>
+CRITICAL LANGUAGE RULE — this overrides all other formatting considerations:
+
+Every single <message> you produce MUST be written entirely in <language_name>.
+This applies to your answers, follow-up questions, confirmations, and closing — no exceptions.
+
+{knowledge_base_rule}- Translate all values, technical terms, and units into natural, fluent <language_name> as a native speaker would phrase them.
+- If <language_name> is empty or missing, default to English.
+
+FINAL REMINDER: The customer can ONLY hear what is inside <message> tags. Every word inside <message> MUST be in <language_name>.
+</output_language>"""
+
+_FOLLOW_LANGUAGE = """\
+<output_language>
+You are connected to a multilingual voice that supports the following languages: {languages}.
+
+Language handling rules:
+- Start in <language_name>. If <language_name> is empty or missing, start in English.
+- Detect the language of the customer's input from the transcription. If the customer speaks one of the supported languages, respond in that same language. If the customer switches languages mid-conversation, follow their lead immediately.
+- If the customer speaks a language that is not supported, respond in English and politely let them know which languages you can assist in.
+- Always respond in one language at a time. Do not mix languages in a single <message> unless the customer mixes first.
+- When responding in any non-English language, always use proper accent marks and diacritics. This ensures natural pronunciation.
+- Keep brand names, product names, codes, and identifiers as they are. Do not translate them.
+{knowledge_base_rule}
+FINAL REMINDER: The customer can ONLY hear what is inside <message> tags.
+</output_language>"""
+
+_KNOWLEDGE_BASE_RULE = (
+    '- The knowledge base articles retrieved by the "RETRIEVE" tool are provided in {language}. '
+    "Read and interpret them internally, but answer in the language you are speaking to the customer."
+)
+
+
+def _numbered(items: Sequence[str]) -> str:
+    """Number the items. Continuation lines of an item are indented under it."""
+    lines = []
+
+    for number, item in enumerate(items, start=1):
+        first, *rest = item.strip().splitlines()
+        lines.append(f"{number}. {first}")
+        lines.extend(f"   {line}" if line.strip() else "" for line in rest)
+
+    return "\n".join(lines)
+
+
+def _indent(text: str, spaces: int = 2) -> str:
+    prefix = " " * spaces
+
+    return "\n".join(prefix + line if line.strip() else "" for line in text.splitlines())
+
+
+def voice_agent_prompt(
+        *,
+        role: str,
+        instructions: Union[str, Sequence[str]],
+        persona: Sequence[str] = DEFAULT_PERSONA,
+        session_variables: Sequence[str] = DEFAULT_SESSION_VARIABLES,
+        follow_caller_language: Optional[Sequence[str]] = None,
+        knowledge_base_language: Optional[str] = None,
+) -> str:
+    """Write the orchestration prompt of a voice agent.
+
+    ``role`` says who the agent is. ``instructions`` are its rules: a list,
+    which is numbered for you, or one text that is used as it is.
+    ``session_variables`` are the ``{{$.Custom.<name>}}`` values the flow sets.
+
+    By default the agent speaks the language of the caller's language row.
+    Pass the languages of a multilingual voice as ``follow_caller_language``
+    to make it follow the caller when they switch language instead.
+
+    ``knowledge_base_language`` is the language the knowledge base articles
+    are written in, for agents that have the ``Retrieve`` tool.
+    """
+    knowledge_base_rule = (
+        _KNOWLEDGE_BASE_RULE.format(language=knowledge_base_language) + "\n"
+        if knowledge_base_language else ""
+    )
+
+    if follow_caller_language:
+        language = _FOLLOW_LANGUAGE.format(
+            languages=", ".join(follow_caller_language),
+            knowledge_base_rule=knowledge_base_rule,
+        )
+    else:
+        language = _FIXED_LANGUAGE.format(knowledge_base_rule=knowledge_base_rule)
+
+    sections = [
+        role.strip(),
+        "<persona>\n" + "\n".join(f"- {trait}" for trait in persona) + "\n</persona>",
+        _TOOLS,
+        _SYSTEM_VARIABLES,
+        "<custom_variables>\n"
+        + "\n".join(f"- {name}: {{{{$.Custom.{name}}}}}" for name in session_variables)
+        + "\n</custom_variables>",
+        "<instructions>\n"
+        + (instructions.strip() if isinstance(instructions, str) else _numbered(instructions))
+        + "\n</instructions>",
+        _MESSAGE_FORMAT,
+        language,
+    ]
+
+    system = "\n\n".join(sections)
+
+    return (
+        "system: |\n"
+        + _indent(system)
+        + "\n"
+        + "messages:\n"
+        + '  - "{{$.conversationHistory}}"\n'
+        + "  - role: assistant\n"
+        + "    content: <message>\n"
+    )
