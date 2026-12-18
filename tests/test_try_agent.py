@@ -6,6 +6,7 @@ The requests are also compared with what Connect and the Lex bot send on a
 real call, as CloudTrail recorded it.
 """
 
+import datetime
 import json
 
 import pytest
@@ -42,7 +43,7 @@ def _reply(text=None, tool=None, status="PROCESSING", token="next"):
     return reply
 
 
-def _tool_span(tool, status="OK", description=None, result="ten articles"):
+def _tool_span(tool, status="OK", description=None, result="ten articles", agent=None):
     span = {
         "spanId": f"span-{tool}", "assistantId": ASSISTANT_ID, "sessionId": SESSION_ID,
         "spanName": "execute_tool", "spanType": "CLIENT", "startTimestamp": NOW, "endTimestamp": NOW,
@@ -58,6 +59,9 @@ def _tool_span(tool, status="OK", description=None, result="ten articles"):
 
     if description:
         span["statusDescription"] = description
+
+    if agent:
+        span["attributes"]["aiAgentName"] = agent
 
     return span
 
@@ -157,16 +161,16 @@ def test_a_turn_is_run_the_way_a_call_runs_it(script, tmp_path, capsys):
 
 def test_a_tool_that_failed_is_shown_with_its_error(script, tmp_path, capsys):
     failure = "MCP client failure: MCP tool call for 'aws_service__qconnect_Retrieve' failed: Target entity not found"
-    replies = [_reply("I cannot reach that information."), _reply(tool="ESCALATE", status="CLOSED", token=None)]
-    spans = (INVOKED, _tool_span("Retrieve", "ERROR", failure), _tool_span("ESCALATE"))
+    replies = [_reply("I cannot reach that information."), _reply(tool="Escalate", status="CLOSED", token=None)]
+    spans = (INVOKED, _tool_span("Retrieve", "ERROR", failure), _tool_span("Escalate"))
 
     _, written = _try(script, tmp_path, _qconnect_answers(replies, spans=spans))
     printed = capsys.readouterr().out
 
     assert f"Retrieve: ERROR  {failure}" in printed
-    assert "agent hands the call back with ESCALATE" in printed
-    assert [step[:2] for step in written["latest/assistance"]["tools"]] == [["Retrieve", "ERROR"], ["ESCALATE", "OK"]]
-    assert f"latest/assistance: Retrieve ERROR ({failure}); ESCALATE OK" in printed
+    assert "agent hands the call back with Escalate" in printed
+    assert [step[:2] for step in written["latest/assistance"]["tools"]] == [["Retrieve", "ERROR"], ["Escalate", "OK"]]
+    assert f"latest/assistance: Retrieve ERROR ({failure}); Escalate OK" in printed
 
 
 def test_the_same_turn_can_be_run_under_each_way_of_naming_the_agent(script, tmp_path, capsys):
@@ -203,14 +207,15 @@ def test_it_waits_for_the_trace(script, tmp_path):
     def spans(**_):
         attempts.append(1)
 
-        return {"spans": [INVOKED, _tool_span("Retrieve")] if len(attempts) == 3 else []}
+        return {"spans": [INVOKED, _tool_span("Retrieve")] if len(attempts) >= 3 else []}
 
     qconnect = _qconnect_answers([_reply("Done.", status="READY", token=None)])
     qconnect["list_spans"] = spans
 
     _, written = _try(script, tmp_path, qconnect)
 
-    assert len(attempts) == 3
+    # Twice with nothing, once with the trace, and once more to see that it has stopped growing.
+    assert len(attempts) == 4
     assert [step[0] for step in written["latest/assistance"]["tools"]] == ["Retrieve"]
 
 
@@ -326,15 +331,16 @@ def test_several_sentences_are_one_conversation(script, tmp_path, capsys):
 
 
 def test_nothing_more_is_said_once_the_agent_has_given_the_call_back(script, tmp_path, capsys):
-    replies = [_reply("I will transfer you."), _reply(tool="ESCALATE", status="CLOSED", token=None)]
+    replies = [_reply("I will transfer you."), _reply(tool="Escalate", status="CLOSED", token=None)]
 
     calls, written = _try(script, tmp_path, _qconnect_answers(replies), "I want a person", "Yes, restart it", "Thanks")
 
     assert len([1 for method, _ in calls if method == "send_message"]) == 1
     assert written["latest/assistance"]["said"] == ["I want a person"]
     assert written["latest/assistance"]["not_said"] == ["Yes, restart it", "Thanks"]
-    # The trace of the one turn there was is there: it is not waited for a turn that was never run.
-    assert len([1 for method, _ in calls if method == "list_spans"]) == 1
+    # The trace of the one turn there was is there: it is read, read again to
+    # see that it has stopped growing, and not waited for a turn that was never run.
+    assert len([1 for method, _ in calls if method == "list_spans"]) == 2
 
     printed = capsys.readouterr().out
 
@@ -402,15 +408,133 @@ def test_it_waits_for_the_trace_of_every_turn(script, tmp_path):
         attempts.append(1)
         first_turn = [INVOKED, _tool_span("GetStatus")]
 
-        return {"spans": first_turn + [_second(INVOKED), _tool_span("Reboot")] if len(attempts) == 3 else first_turn}
+        return {"spans": first_turn + [_second(INVOKED), _tool_span("Reboot")] if len(attempts) >= 3 else first_turn}
 
     qconnect = _qconnect_answers([_reply("Shall I?", status="READY", token=None), _reply("Done.", status="READY", token=None)])
     qconnect["list_spans"] = spans
 
     _, written = _try(script, tmp_path, qconnect, "It shows an error", "Yes")
 
-    assert len(attempts) == 3
+    assert len(attempts) == 4
     assert [step[0] for step in written["latest/assistance"]["tools"]] == ["GetStatus", "Reboot"]
+
+
+# --- A conversation that one agent hands to another --------------------------------------------
+
+FRONT, ORDERS = "FrontDeskAgent-0a1b2c3d", "OrdersAgent-0a1b2c3d"
+
+
+def _turn(agent, number, started, parent=None):
+    """An agent's turn, as the trace of a real conversation has it: a turn the
+    caller started has no parent, a turn an agent started by handing the
+    conversation over has the hand-off as its parent."""
+    span = {
+        "spanId": f"turn-{number}", "assistantId": ASSISTANT_ID, "sessionId": SESSION_ID, "spanName": "invoke_agent",
+        "spanType": "SERVER", "startTimestamp": started, "endTimestamp": started, "status": "OK", "requestId": "request-1",
+        "attributes": {"operationName": "invoke_agent", "aiAgentName": agent, "aiAgentInvoker": "CONNECT"},
+    }
+
+    if parent:
+        span["parentSpanId"] = parent
+
+    return span
+
+
+def _handed_over(started):
+    return {
+        "spanId": "handoff-1", "parentSpanId": "turn-1", "assistantId": ASSISTANT_ID, "sessionId": SESSION_ID,
+        "spanName": "invoke_collaborator", "spanType": "CLIENT", "startTimestamp": started, "endTimestamp": started,
+        "status": "OK", "requestId": "request-1",
+        "attributes": {"operationName": AGENT_ID, "aiAgentName": FRONT, "interactionMode": "HANDOFF", "targetAgentId": f"{AGENT_ID}:2"},
+    }
+
+
+def _at(seconds, span):
+    """The same step, at that moment of the conversation."""
+    moment = NOW + datetime.timedelta(seconds=seconds)
+
+    return dict(span, startTimestamp=moment, endTimestamp=moment, spanId=f"{span['spanId']}-{seconds}")
+
+
+def _handed_over_conversation():
+    """The trace of a conversation of two turns, as one that was handed over
+    looked in an account: the first agent's turn holds the hand-off and the
+    other agent's first turn; the caller's next sentence goes straight to the
+    other agent, which gives the conversation back, and the first agent ends it."""
+    at = lambda seconds: NOW + datetime.timedelta(seconds=seconds)
+
+    return [
+        _turn(FRONT, 1, at(0)),
+        dict(_handed_over(at(1))),
+        _turn(ORDERS, 2, at(2), parent="handoff-1"),
+        _at(3, _tool_span("PlaceOrder", agent=ORDERS)),
+        _turn(ORDERS, 3, at(10)),
+        _at(11, _tool_span("Complete", agent=ORDERS)),
+        _turn(FRONT, 4, at(12)),
+        _at(13, _tool_span("Complete", agent=FRONT)),
+    ]
+
+
+def test_a_conversation_that_is_handed_over_shows_who_answered_and_who_called_each_tool(script, tmp_path, capsys):
+    replies = [
+        _reply("I will pass you to a colleague."), _reply("Your pizza is ordered. Anything else?", status="READY", token=None),
+        _reply("Goodbye."), _reply(tool="Complete", status="CLOSED", token=None),
+    ]
+    # Handed over in the wrong order, to see that it is put in order.
+    spans = list(reversed(_handed_over_conversation()))
+
+    _, written = _try(script, tmp_path, _qconnect_answers(replies, spans=spans), "A pizza, please", "No, thanks")
+    printed = capsys.readouterr().out
+    result = written["latest/assistance"]
+
+    assert result["answered_by"] == [FRONT, ORDERS, FRONT]
+    assert f"who answered: {FRONT}, then {ORDERS}, then {FRONT}" in printed
+    assert [(step[0], step[3]) for step in result["tools"]] == [("PlaceOrder", ORDERS), ("Complete", ORDERS), ("Complete", FRONT)]
+    assert "tools the agents called:" in printed
+    assert f"PlaceOrder ({ORDERS}): OK" in printed and f"Complete ({FRONT}): OK" in printed
+    assert f"latest/assistance: {FRONT} → {ORDERS} → {FRONT}: PlaceOrder OK; Complete OK; Complete OK" in printed
+
+
+def test_a_conversation_with_one_agent_is_shown_as_before(script, tmp_path, capsys):
+    replies = [_reply("Restart the router.", status="READY", token=None)]
+    spans = (_turn(ORDERS, 1, NOW), _tool_span("Retrieve", agent=ORDERS))
+
+    _, written = _try(script, tmp_path, _qconnect_answers(replies, spans=spans), "It is offline")
+    printed = capsys.readouterr().out
+
+    assert written["latest/assistance"]["answered_by"] == [ORDERS]
+    assert "who answered" not in printed
+    assert "tools the agent called:" in printed and "     Retrieve: OK" in printed
+    assert "latest/assistance: Retrieve OK" in printed
+
+
+def test_the_trace_of_a_handed_over_conversation_is_read_until_it_stops_growing(script, tmp_path):
+    """One thing the caller says makes several agent turns, so the trace has
+    a turn for everything that was said long before it is whole."""
+    whole = _handed_over_conversation()
+    attempts = []
+
+    def spans(**_):
+        attempts.append(1)
+
+        # The first turn, which already holds two agent turns, is all there is
+        # for two reads. Then the second turn is there too.
+        return {"spans": whole[:4] if len(attempts) <= 2 else whole}
+
+    replies = [
+        _reply("Anything else?", status="READY", token=None), _reply(tool="Complete", status="CLOSED", token=None),
+    ]
+    qconnect = _qconnect_answers(replies)
+    qconnect["list_spans"] = spans
+
+    _, written = _try(script, tmp_path, qconnect, "A pizza, please", "No, thanks")
+
+    # Not whole after the two reads that were alike: only one of the two
+    # things the caller said had been answered. Whole on the third, and read
+    # once more to see that it has stopped growing.
+    assert len(attempts) == 4
+    assert [step[0] for step in written["latest/assistance"]["tools"]] == ["PlaceOrder", "Complete", "Complete"]
+    assert written["latest/assistance"]["answered_by"] == [FRONT, ORDERS, FRONT]
 
 
 def test_one_sentence_and_what_a_contact_flow_does_are_the_defaults(script):

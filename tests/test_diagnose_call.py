@@ -497,6 +497,76 @@ FAILED_TOOL = [{
 }]
 
 
+def _handed_over_step(number, name, agent, status="OK", description=None, **attributes):
+    span = {
+        "spanId": f"span-{number}", "assistantId": ASSISTANT_ID, "sessionId": SESSION_ID,
+        "spanName": name, "spanType": "CLIENT", "startTimestamp": NOW + datetime.timedelta(seconds=number),
+        "endTimestamp": NOW + datetime.timedelta(seconds=number), "status": status, "requestId": "request-1",
+        "attributes": {"operationName": name, "aiAgentName": agent, **attributes},
+    }
+
+    if description:
+        span["statusDescription"] = description
+
+    return span
+
+
+# The two ways a tool call failed in an account after one agent had handed the
+# conversation to another, with the messages as the trace had them.
+NO_TOKEN = (
+    "Failed to get auth token for tool call 'aws_service__qconnect_Retrieve': GetAuthToken failed for account "
+    "111122223333: could not obtain an authorization token for the AI agent. Check the AI agent's security profile "
+    "configuration. (UserNotOnboardedException)"
+)
+NOT_ALLOWED = 'MCP tool "gateway_orders-0a1b2c3d__Orders___PLACE_ORDER" returned error: MCP error -32001: Tool is not allowed'
+
+
+def test_a_conversation_that_was_handed_over_shows_who_did_each_step(script, tmp_path, capsys):
+    spans = [
+        _handed_over_step(1, "invoke_agent", "FrontDeskAgent"),
+        _handed_over_step(2, "invoke_collaborator", "FrontDeskAgent", interactionMode="HANDOFF", targetAgentId=f"{AGENT_ID}:2"),
+        _handed_over_step(3, "invoke_agent", "OrdersAgent"),
+        _handed_over_step(4, "execute_tool", "OrdersAgent"),
+        _handed_over_step(5, "return_to_agent", "OrdersAgent", returnReason="COMPLETE"),
+    ]
+
+    report, _ = _diagnose(script, tmp_path, _session(qconnect=_qconnect_answers(spans=spans)))
+    printed = capsys.readouterr().out
+
+    assert report.findings == []
+    assert f"invoke_collaborator  invoke_collaborator  [FrontDeskAgent]  hands the conversation to {AGENT_ID}:2" in printed
+    assert "execute_tool  execute_tool  [OrdersAgent]" in printed
+    assert "the agent ended with: COMPLETE" in printed
+
+
+def test_a_conversation_with_one_agent_does_not_name_it_on_every_step(script, tmp_path, capsys):
+    spans = [_handed_over_step(1, "invoke_agent", "OrdersAgent"), _handed_over_step(2, "execute_tool", "OrdersAgent")]
+
+    _diagnose(script, tmp_path, _session(qconnect=_qconnect_answers(spans=spans)))
+
+    assert "[OrdersAgent]" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("description, error_type, missing", [
+    (NO_TOKEN, "McpClientException", "has no security profile on the ARN of the version the hand-off names"),
+    (NOT_ALLOWED, "ToolResultError", "the security profiles of the agent that handed the conversation over do not allow the tool"),
+])
+def test_a_tool_call_that_fails_after_a_handoff_is_explained(script, tmp_path, description, error_type, missing):
+    spans = [
+        _handed_over_step(1, "invoke_agent", "FrontDeskAgent"),
+        _handed_over_step(2, "invoke_collaborator", "FrontDeskAgent", interactionMode="HANDOFF", targetAgentId=f"{AGENT_ID}:2"),
+        _handed_over_step(3, "execute_tool", "OrdersAgent", status="ERROR", description=description, errorType=error_type),
+    ]
+
+    report, _ = _diagnose(script, tmp_path, _session(qconnect=_qconnect_answers(spans=spans)))
+    findings = "\n".join(report.findings)
+
+    assert f"Step 'execute_tool' ended in ERROR: {description}" in findings
+    assert "when 'OrdersAgent' called a tool" in findings and missing in findings
+    # Not the error of an agent that a contact flow calls and that has no profile at all.
+    assert "Target entity not found" not in findings
+
+
 def test_each_agent_version_is_asked_about_under_its_own_arn(script, tmp_path):
     """The ARN of version 1 is "…/<agent ID>:1". Adding the number to the ARN
     of the agent gives "…:$LATEST:1", which Connect refuses."""

@@ -1,6 +1,7 @@
 """Synth tests of the constructs and of the sample app. Nothing is deployed."""
 
 import json
+import re
 
 import aws_cdk as cdk
 import pytest
@@ -9,6 +10,7 @@ from aws_cdk.assertions import Template
 
 from conftest import ENV, REPO_ROOT
 from connect_pattern import (
+    Handoff,
     DEFAULT_LANG_DEFINITION,
     ConnectPattern,
     ConnectPatternProps,
@@ -20,7 +22,7 @@ from connect_pattern import (
 )
 from connect_pattern.contact_flows import AGENTIC_VOICE_FLOW_PATH, render_flow_template
 from connect_pattern.prompts import voice_agent_prompt
-from stacks import ChargerDoctorStack, CustomerSupportStack, SharedStack, TechnicianVisitStack
+from stacks import ChargerDoctorStack, CustomerSupportStack, FrontDoorStack, SharedStack, TechnicianVisitStack
 
 PROMPT = voice_agent_prompt(role="You take orders for a pizzeria.", instructions=["Ask what the customer wants."])
 LANGUAGES = DEFAULT_LANG_DEFINITION
@@ -92,6 +94,12 @@ def _action(flow: dict, action_type: str, identifier: str = None) -> dict:
         a for a in flow["Actions"]
         if a["Type"] == action_type and identifier in (None, a["Identifier"])
     ]
+
+    return action
+
+
+def _action_by_id(flow: dict, identifier: str) -> dict:
+    (action,) = [a for a in flow["Actions"] if a["Identifier"] == identifier]
 
     return action
 
@@ -614,8 +622,43 @@ def test_experience_agent_gets_the_tools_and_knowledge_base_it_was_given(app):
     assert [tool["ToolType"] for tool in tools] == [
         "RETURN_TO_CONTROL", "RETURN_TO_CONTROL", "MODEL_CONTEXT_PROTOCOL", "MODEL_CONTEXT_PROTOCOL",
     ]
-    assert [tool["ToolId"] for tool in tools[:2]] == ["COMPLETE", "ESCALATE"]
+    assert [tool["ToolName"] for tool in tools[:2]] == ["Complete", "Escalate"]
     assert tools[-1]["ToolId"] == "aws_service__qconnect_Retrieve"
+
+
+def test_the_two_tools_that_give_the_contact_back_are_the_ones_connect_reserves(app):
+    """Connect recognises them by their exact names. Seen in an account: an
+    agent whose tool was called "COMPLETE" could not be handed a conversation
+    ("must configure the reserved 'Complete' RETURN_TO_CONTROL tool"), and
+    agents with the two tools in this shape, which is the one the agents AWS
+    ships have, could: a name, a type, one reason, and no tool ID."""
+    stack, pattern = _pattern(app)
+    _experience(stack, pattern)
+
+    (agent,) = Template.from_stack(stack).find_resources("AWS::Wisdom::AIAgent").values()
+    complete, escalate = agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]
+
+    for tool, name in ((complete, "Complete"), (escalate, "Escalate")):
+        assert set(tool) == {"ToolName", "ToolType", "Description", "Instruction", "InputSchema"}
+        assert (tool["ToolName"], tool["ToolType"]) == (name, "RETURN_TO_CONTROL")
+        assert set(tool["InputSchema"]["properties"]) == {"reason"} and tool["InputSchema"]["required"] == ["reason"]
+        assert tool["Instruction"]["Instruction"].startswith("Use this tool when ")
+
+
+def test_the_flow_branches_on_the_names_of_those_two_tools(orders_flow):
+    """The name of the tool the agent used is what the flow finds in the Lex
+    session attribute "Tool"."""
+    tool_used = _action(orders_flow, "Compare", "Check contact attributes")
+
+    assert tool_used["Parameters"] == {"ComparisonValue": "$.Lex.SessionAttributes.Tool"}
+    assert {
+        branch["Condition"]["Operands"][0]: _action_by_id(orders_flow, branch["NextAction"])["Type"]
+        for branch in tool_used["Transitions"]["Conditions"]
+    } == {"Complete": "DisconnectParticipant", "Escalate": "UpdateContactEventHooks"}
+
+    # What the flow designer shows is what the flow does.
+    shown = orders_flow["Metadata"]["ActionMetadata"][tool_used["Identifier"]]["conditionMetadata"]
+    assert [condition["value"] for condition in shown] == ["Complete", "Escalate"]
 
 
 def test_a_deployed_knowledge_base_is_left_as_it_was_created(app):
@@ -726,6 +769,296 @@ def test_agentic_voice_flow_needs_an_escalation_queue(app):
         _experience(stack, pattern)
 
 
+# --- Hand-offs: an experience passes its callers to others ---------------------------------------
+
+WHEN_ORDERS = "Transfer the customer to this agent when they want to order a pizza. The agent takes the order."
+WHEN_RETURNS = "Transfer the customer to this agent when something was wrong with what they got."
+
+
+def _front_desk(orders_prompt=PROMPT, orders_tool="PLACE_ORDER", when_orders=WHEN_ORDERS, front_desk=True):
+    """A pattern, two experiences in a stack each, and one more that hands its
+    callers to those two. Returns the template of every stack, and the app."""
+    app = cdk.App()
+    shared, pattern = _pattern(app)
+    stacks = {name: cdk.Stack(app, name, env=ENV) for name in ("Orders", "Returns", "FrontDesk")}
+
+    orders = _experience(stacks["Orders"], pattern, "Orders", prompt=orders_prompt, tools=[_tool(stacks["Orders"], orders_tool)])
+    returns = _experience(stacks["Returns"], pattern, "Returns")
+
+    if front_desk:
+        _experience(
+            stacks["FrontDesk"], pattern, "FrontDesk",
+            handoffs=[Handoff(orders, when=when_orders), Handoff(returns, when=WHEN_RETURNS)],
+        )
+
+    assembly = app.synth()
+
+    return {name: Template.from_stack(stack) for name, stack in {"Shared": shared, **stacks}.items()}, assembly
+
+
+@pytest.fixture(scope="module")
+def handing_over():
+    return _front_desk()
+
+
+def _only(template: Template, resource_type: str, where=lambda name, resource: True) -> tuple:
+    """The logical ID and the resource of the one resource of that type (for which ``where`` holds)."""
+    (found,) = [
+        (name, resource) for name, resource in template.find_resources(resource_type).items() if where(name, resource)
+    ]
+
+    return found
+
+
+def _read_from(template: Template, value: dict) -> dict:
+    """How another stack reads ``value`` of this stack: through the export of it."""
+    (export,) = [
+        output["Export"]["Name"] for output in template.to_json().get("Outputs", {}).values() if output["Value"] == value
+    ]
+
+    return {"Fn::ImportValue": export}
+
+
+def _profile_id(profile_arn: dict) -> dict:
+    return {"Fn::Select": [3, {"Fn::Split": ["/", profile_arn]}]}
+
+
+def _bindings(template: Template) -> dict:
+    return template.find_resources("Custom::AgentSecurityProfile")
+
+
+def test_an_experience_hands_its_callers_to_experiences_of_other_stacks(handing_over):
+    """What Connect takes as a hand-off (seen in an account): a published
+    version of the other agent, written "<agent ID>:<version number>". The
+    agent as it was last saved is refused ("must reference an immutable
+    numeric version")."""
+    templates, assembly = handing_over
+    _, agent = _only(templates["FrontDesk"], "AWS::Wisdom::AIAgent")
+    handoffs = agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["MultiAgentConfigurations"]
+
+    assert [list(handoff) for handoff in handoffs] == [["HandoffAgentConfiguration"]] * 2
+    assert [handoff["HandoffAgentConfiguration"]["Instruction"] for handoff in handoffs] == [
+        {"Instruction": WHEN_ORDERS}, {"Instruction": WHEN_RETURNS},
+    ]
+    assert [handoff["HandoffAgentConfiguration"]["ImmediateHandoff"] for handoff in handoffs] == [False, False]
+
+    # Each names the other agent by what the resource that publishes a version
+    # of it, and attaches its security profile to that version, gives back.
+    for handoff, other in zip(handoffs, ("Orders", "Returns")):
+        binding, _ = _only(templates["FrontDesk"], "Custom::AgentSecurityProfile", lambda name, _: f"{other}VersionProfile" in name)
+
+        assert handoff["HandoffAgentConfiguration"]["AgentTarget"] == {"AIAgentId": {"Fn::GetAtt": [binding, "AgentVersion"]}}
+
+    # The one that hands over is deployed after the others, and reads from them.
+    dependencies = {
+        stack.stack_name: [dependency.id for dependency in stack.dependencies if not dependency.id.endswith(".assets")]
+        for stack in assembly.stacks
+    }
+
+    assert dependencies == {
+        "Shared": [], "Orders": ["Shared"], "Returns": ["Shared"], "FrontDesk": ["Shared", "Orders", "Returns"],
+    }
+
+
+def test_nothing_is_added_to_an_experience_that_callers_are_handed_to():
+    """It is only read: everything a hand-off needs belongs to the experience
+    that hands over, so the others are deployed and changed as before."""
+    with_front_desk, _ = _front_desk()
+    without, _ = _front_desk(front_desk=False)
+
+    for stack in ("Shared", "Orders", "Returns"):
+        assert with_front_desk[stack].to_json()["Resources"] == without[stack].to_json()["Resources"]
+
+    assert set(with_front_desk["Orders"].to_json()["Outputs"]) > set(without["Orders"].to_json().get("Outputs", {}))
+
+
+def test_a_handoff_names_a_version_published_for_it_that_has_the_agents_security_profile(handing_over):
+    """An agent that is handed a conversation gets its permissions from the
+    profile on the ARN of the version the hand-off names. With the profile on
+    the agent only, its tool calls failed with "could not obtain an
+    authorization token for the AI agent" (seen in an account)."""
+    templates, _ = handing_over
+    front_desk, orders = templates["FrontDesk"], templates["Orders"]
+
+    orders_agent, _ = _only(orders, "AWS::Wisdom::AIAgent")
+    orders_profile, _ = _only(orders, "AWS::Connect::SecurityProfile")
+    version, published = _only(front_desk, "AWS::Wisdom::AIAgentVersion", lambda name, _: "OrdersVersion" in name)
+    _, binding = _only(front_desk, "Custom::AgentSecurityProfile", lambda name, _: "OrdersVersionProfile" in name)
+
+    assert published["Properties"]["AIAgentId"] == _read_from(orders, {"Fn::GetAtt": [orders_agent, "AIAgentId"]})
+
+    properties = dict(binding["Properties"])
+    properties.pop("ServiceToken")
+
+    assert properties == {
+        "InstanceId": _read_from(templates["Shared"], {"Fn::GetAtt": [_only(templates["Shared"], "AWS::Connect::Instance")[0], "Id"]}),
+        "AgentArn": _read_from(orders, {"Fn::GetAtt": [orders_agent, "AIAgentArn"]}),
+        "VersionNumber": {"Fn::GetAtt": [version, "VersionNumber"]},
+        "SecurityProfileId": _profile_id(_read_from(orders, {"Fn::GetAtt": [orders_profile, "SecurityProfileArn"]})),
+    }
+    assert version in binding["DependsOn"]
+
+
+def test_the_agent_that_hands_over_is_lent_the_security_profiles_of_the_others(handing_over):
+    """A tool the other agent calls is also checked against the profiles of
+    the agent that handed over: without theirs it failed with "Tool is not
+    allowed" (seen in an account). They are lent where they were when it
+    worked: on the agent and on its published version."""
+    templates, _ = handing_over
+    front_desk = templates["FrontDesk"]
+
+    agent, _ = _only(front_desk, "AWS::Wisdom::AIAgent")
+    version, _ = _only(front_desk, "AWS::Wisdom::AIAgentVersion", lambda name, _: "FrontDeskAgentVersion" in name)
+    lent = {
+        name: binding["Properties"] for name, binding in _bindings(front_desk).items()
+        if binding["Properties"]["AgentArn"] == {"Fn::GetAtt": [agent, "AIAgentArn"]}
+    }
+
+    expected = []
+
+    for other in ("Orders", "Returns"):
+        profile, _ = _only(templates[other], "AWS::Connect::SecurityProfile")
+        profile_id = _profile_id(_read_from(templates[other], {"Fn::GetAtt": [profile, "SecurityProfileArn"]}))
+        expected += [(profile_id, None), (profile_id, {"Fn::GetAtt": [version, "VersionNumber"]})]
+
+    assert [(properties["SecurityProfileId"], properties.get("VersionNumber")) for properties in lent.values()] == expected
+
+    # One at a time, and after the agent's own profile: each of them changes
+    # the security profiles of the same agent.
+    own_binding, _ = _only(front_desk, "Custom::AWS")
+    before = own_binding
+
+    for name in lent:
+        depends_on = front_desk.find_resources("Custom::AgentSecurityProfile")[name]["DependsOn"]
+
+        assert before in depends_on and version in depends_on
+        before = name
+
+
+def _version_ids(templates: dict) -> dict:
+    """The logical ID of the version the front desk publishes of each of the others."""
+    return {
+        other: _only(templates["FrontDesk"], "AWS::Wisdom::AIAgentVersion", lambda name, _: f"{other}Version" in name)[0]
+        for other in ("Orders", "Returns")
+    }
+
+
+def test_a_change_to_an_experience_reaches_the_callers_who_are_handed_to_it(handing_over):
+    """A hand-off names a version, and a version does not change. So a change
+    to the other experience's agent makes the experience that hands over
+    publish a new version of it and name that one."""
+    as_it_was = _version_ids(handing_over[0])
+
+    assert _version_ids(_front_desk()[0]) == as_it_was       # the same on every synth
+
+    another_prompt = voice_agent_prompt(role="You take orders for a bakery.", instructions=["Ask what the customer wants."])
+    changed = _version_ids(_front_desk(orders_prompt=another_prompt)[0])
+
+    assert changed["Orders"] != as_it_was["Orders"] and changed["Returns"] == as_it_was["Returns"]
+
+    changed = _version_ids(_front_desk(orders_tool="CANCEL_ORDER")[0])
+
+    assert changed["Orders"] != as_it_was["Orders"] and changed["Returns"] == as_it_was["Returns"]
+
+    # What the one that hands over says about the other is not a change to the other.
+    assert _version_ids(_front_desk(when_orders="Transfer every customer who is hungry.")[0]) == as_it_was
+
+
+def test_the_resources_of_a_handoff_can_be_created_in_some_order(handing_over):
+    """CloudFormation refuses a template in which resources wait for each other in a circle."""
+    resources = handing_over[0]["FrontDesk"].to_json()["Resources"]
+
+    def named(value):
+        if isinstance(value, dict):
+            if "Ref" in value:
+                yield value["Ref"]
+            if "Fn::GetAtt" in value:
+                yield value["Fn::GetAtt"][0]
+            for item in value.values():
+                yield from named(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from named(item)
+
+    waits_for = {
+        name: {other for other in [*named(resource.get("Properties", {})), *resource.get("DependsOn", [])] if other in resources}
+        for name, resource in resources.items()
+    }
+    created = set()
+
+    while len(created) < len(resources):
+        ready = {name for name, others in waits_for.items() if name not in created and others <= created}
+
+        assert ready, f"these wait for each other: {sorted(set(resources) - created)}"
+        created |= ready
+
+    # The agent is only told about the others once their versions can be used.
+    agent, _ = _only(handing_over[0]["FrontDesk"], "AWS::Wisdom::AIAgent")
+
+    assert {name for name in _bindings(handing_over[0]["FrontDesk"]) if "VersionProfile" in name} <= waits_for[agent]
+
+
+def test_the_function_that_attaches_profiles_can_only_reach_the_instance_and_its_agents(handing_over):
+    templates, _ = handing_over
+    _, policy = _only(templates["FrontDesk"], "AWS::IAM::Policy", lambda name, _: "ProfileBinderFn" in name)
+    attach, read_agent = policy["Properties"]["PolicyDocument"]["Statement"]
+
+    assert attach["Action"] == [
+        "connect:AssociateSecurityProfiles", "connect:DisassociateSecurityProfiles", "connect:ListEntitySecurityProfiles",
+    ]
+
+    instance = _read_from(templates["Shared"], {"Fn::GetAtt": [_only(templates["Shared"], "AWS::Connect::Instance")[0], "Arn"]})
+    assistant = _read_from(templates["Shared"], {"Fn::GetAtt": [_only(templates["Shared"], "AWS::Wisdom::Assistant")[0], "AssistantId"]})
+    the_instance, everything_in_it, agents = attach["Resource"]
+
+    assert the_instance == instance and everything_in_it == {"Fn::Join": ["", [instance, "/*"]]}
+    # Every agent of the assistant, under each of its ARNs.
+    assert agents["Fn::Join"][1][-3:] == [":wisdom:us-east-1:111122223333:ai-agent/", assistant, "/*"]
+    # Connect does not accept this one limited to an agent (seen in a deployment).
+    assert read_agent == {"Action": "wisdom:GetAIAgent", "Effect": "Allow", "Resource": "*"}
+
+
+def test_an_experience_that_hands_nobody_over_has_none_of_it(app):
+    stack, pattern = _pattern(app)
+    _experience(stack, pattern)
+    template = Template.from_stack(stack)
+
+    _, agent = _only(template, "AWS::Wisdom::AIAgent")
+
+    assert "MultiAgentConfigurations" not in agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]
+    assert _bindings(template) == {}
+    _count(template, Wisdom__AIAgentVersion=1)
+
+
+def test_handoffs_connect_would_refuse_are_refused_before_anything_is_deployed(app):
+    stack, pattern = _pattern(app)
+    others = [_experience(stack, pattern, f"Desk{number}") for number in range(6)]
+
+    with pytest.raises(ValueError, match="hands callers to 6 experiences; Connect allows 5"):
+        _experience(stack, pattern, "TooMany", handoffs=[Handoff(other, when="Always.") for other in others])
+
+    with pytest.raises(ValueError, match="hands callers to 'Desk0' more than once"):
+        _experience(stack, pattern, "Twice", handoffs=[Handoff(others[0], when="Always."), Handoff(others[0], when="Never.")])
+
+    with pytest.raises(ValueError, match="does not say when to hand callers to 'Desk0'"):
+        _experience(stack, pattern, "Silent", handoffs=[Handoff(others[0], when="  ")])
+
+    # One level: an agent that is handed a conversation cannot hand it on.
+    front = _experience(stack, pattern, "Front", handoffs=[Handoff(others[0], when="Always.")])
+
+    with pytest.raises(ValueError, match="cannot hand callers to 'Front', which hands callers on itself"):
+        _experience(stack, pattern, "Lobby", handoffs=[Handoff(front, when="Always.")])
+
+    elsewhere = cdk.Stack(app, "Elsewhere", env=ENV)
+    another_pattern = ConnectPattern(elsewhere, "ConnectPattern", _props(instance=ConnectPatternProps.Instance(alias="another")))
+
+    with pytest.raises(ValueError, match="cannot hand callers to 'Desk0': it belongs to another ConnectPattern"):
+        _experience(elsewhere, another_pattern, "Stranger", handoffs=[Handoff(others[0], when="Always.")])
+
+    # None of the refused ones left anything behind.
+    assert sorted(pattern.experiences) == ["Desk0", "Desk1", "Desk2", "Desk3", "Desk4", "Desk5", "Front"]
+
+
 # --- Contact flow ------------------------------------------------------------------------------
 
 @pytest.fixture
@@ -781,7 +1114,7 @@ def test_escalate_sets_the_flow_the_caller_waits_in_before_the_transfer(orders_f
 
     (on_escalate,) = [
         branch["NextAction"] for branch in tool_used["Transitions"]["Conditions"]
-        if branch["Condition"]["Operands"] == ["ESCALATE"]
+        if branch["Condition"]["Operands"] == ["Escalate"]
     ]
 
     assert on_escalate == set_hold_flow["Identifier"]
@@ -1073,6 +1406,12 @@ def sample():
         "TechnicianVisitStack": TechnicianVisitStack(app, "TechnicianVisitStack", shared=shared, env=ENV),
         "ChargerDoctorStack": ChargerDoctorStack(app, "ChargerDoctorStack", shared=shared, env=ENV),
     }
+    stacks["FrontDoorStack"] = FrontDoorStack(
+        app, "FrontDoorStack",
+        shared=shared,
+        experiences=[stacks[name].experience for name in ("CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack")],
+        env=ENV,
+    )
 
     assembly = app.synth()
     templates = {name: Template.from_stack(stack) for name, stack in stacks.items()}
@@ -1095,6 +1434,7 @@ def test_sample_shared_stack_holds_only_what_is_shared(sample):
     ("CustomerSupportStack", "CustomerSupport", 0, 0),
     ("TechnicianVisitStack", "TechnicianVisit", 1, 1),
     ("ChargerDoctorStack", "ChargerDoctor", 2, 1),
+    ("FrontDoorStack", "FrontDoor", 0, 0),
 ])
 def test_sample_experience_stacks_hold_one_experience_each(sample, stack, experience, gateways, dynamodb_tables):
     _, templates = sample
@@ -1111,7 +1451,7 @@ def test_sample_experience_stacks_hold_one_experience_each(sample, stack, experi
     assert "${" not in json.dumps(_flow(template, experience))
 
 
-def test_sample_experience_stacks_depend_only_on_the_shared_stack(sample):
+def test_sample_experience_stacks_depend_on_the_shared_stack_and_the_front_door_on_them_all(sample):
     assembly, _ = sample
 
     dependencies = {
@@ -1124,7 +1464,34 @@ def test_sample_experience_stacks_depend_only_on_the_shared_stack(sample):
         "CustomerSupportStack": ["AgenticConnectStack"],
         "TechnicianVisitStack": ["AgenticConnectStack"],
         "ChargerDoctorStack": ["AgenticConnectStack"],
+        "FrontDoorStack": ["AgenticConnectStack", "CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack"],
     }
+
+
+def test_sample_front_door_hands_callers_to_the_other_three_experiences(sample):
+    _, templates = sample
+    front_door = templates["FrontDoorStack"]
+    when = json.loads((REPO_ROOT / "assets" / "front_door" / "handoffs.json").read_text())
+
+    _, agent = _only(front_door, "AWS::Wisdom::AIAgent")
+    configuration = agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]
+    handoffs = [handoff["HandoffAgentConfiguration"] for handoff in configuration["MultiAgentConfigurations"]]
+    others = ["CustomerSupport", "TechnicianVisit", "ChargerDoctor"]
+
+    assert [handoff["Instruction"]["Instruction"] for handoff in handoffs] == [when[other] for other in others]
+    assert sorted(when) == sorted(others)
+
+    for handoff, other in zip(handoffs, others):
+        binding, _ = _only(front_door, "Custom::AgentSecurityProfile", lambda name, _: f"{other}VersionProfile" in name)
+
+        assert handoff["AgentTarget"] == {"AIAgentId": {"Fn::GetAtt": [binding, "AgentVersion"]}}
+
+    # It only passes callers on: it has no tool but the two that give the contact back.
+    assert [tool["ToolName"] for tool in configuration["ToolConfigurations"]] == ["Complete", "Escalate"]
+    # One version of its own, and one of each agent it hands callers to.
+    _count(front_door, Wisdom__AIAgentVersion=4)
+    # The others' profiles on their version (3), and lent to its agent and to its version (6).
+    assert len(_bindings(front_door)) == 9
 
 
 def test_sample_shared_stack_prints_what_is_needed_after_a_deploy(sample):
@@ -1156,14 +1523,14 @@ def test_sample_grants_permissions_on_every_resource_only_where_it_has_to(sample
         if statement.get("Resource") == "*"
     }
 
-    experiences = ["CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack"]
+    experiences = ["CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack", "FrontDoorStack"]
 
     assert wildcards == {
         # Connect refuses to attach a security profile to an agent unless this
         # permission is held on every resource (seen in a deployment).
         *[(stack, '"wisdom:GetAIAgent"') for stack in experiences],
         # The form that has been through a deployment; narrowing it has not.
-        ("CustomerSupportStack",
+        ("FrontDoorStack",
          '["connect:AssociatePhoneNumberContactFlow", "connect:DisassociatePhoneNumberContactFlow"]'),
         # Speech synthesis has no resource to name.
         ("AgenticConnectStack", '"polly:SynthesizeSpeech"'),
@@ -1175,7 +1542,7 @@ def test_a_failed_association_can_be_rolled_back(sample):
     deployment gets stuck."""
     _, templates = sample
 
-    for stack in ("CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack"):
+    for stack in ("CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack", "FrontDoorStack"):
         deletes = [
             json.dumps(resource["Properties"]["Delete"])
             for resource in templates[stack].find_resources("Custom::AWS").values()
@@ -1184,7 +1551,9 @@ def test_a_failed_association_can_be_rolled_back(sample):
         assert deletes and all("ignoreErrorCodesMatching" in delete for delete in deletes)
 
 
-def test_sample_phone_number_is_answered_by_customer_support(sample):
+def test_sample_phone_number_is_answered_by_the_front_door(sample):
+    """One number reaches every experience: the front door answers it and
+    hands the caller to the experience that deals with what they need."""
     _, templates = sample
 
     answering = [
@@ -1192,14 +1561,41 @@ def test_sample_phone_number_is_answered_by_customer_support(sample):
         if "associatePhoneNumberContactFlow" in json.dumps(template.to_json())
     ]
 
-    assert answering == ["CustomerSupportStack"]
+    assert answering == ["FrontDoorStack"]
+
+    front_door = templates["FrontDoorStack"]
+    flow, _ = _only(front_door, "AWS::Connect::ContactFlow")
+    _, association = _only(
+        front_door, "Custom::AWS", lambda _, resource: "associatePhoneNumberContactFlow" in json.dumps(resource["Properties"]),
+    )
+
+    assert json.dumps({"Fn::GetAtt": [flow, "ContactFlowArn"]}) in json.dumps(association["Properties"]["Create"])
 
 
 def test_sample_agents_search_the_shared_support_articles(sample):
     _, templates = sample
 
-    for stack, searches in [("CustomerSupportStack", True), ("ChargerDoctorStack", True), ("TechnicianVisitStack", False)]:
+    for stack, searches in [
+        ("CustomerSupportStack", True), ("ChargerDoctorStack", True), ("TechnicianVisitStack", False), ("FrontDoorStack", False),
+    ]:
         (agent,) = templates[stack].find_resources("AWS::Wisdom::AIAgent").values()
         tools = agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]
 
-        assert ("aws_service__qconnect_Retrieve" in [tool["ToolId"] for tool in tools]) == searches
+        # The two tools that give the contact back have no tool ID.
+        assert ("aws_service__qconnect_Retrieve" in [tool.get("ToolId") for tool in tools]) == searches
+
+
+def test_sample_prompts_name_the_two_tools_that_give_the_contact_back_as_the_agent_has_them(sample):
+    _, templates = sample
+
+    for stack in ["CustomerSupportStack", "ChargerDoctorStack", "TechnicianVisitStack", "FrontDoorStack"]:
+        (agent,) = templates[stack].find_resources("AWS::Wisdom::AIAgent").values()
+        (prompt,) = templates[stack].find_resources("AWS::Wisdom::AIPrompt").values()
+        tools = agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]
+        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+
+        for tool in [tool["ToolName"] for tool in tools if tool["ToolType"] == "RETURN_TO_CONTROL"]:
+            assert f'"{tool}"' in text, f"{stack}: the prompt never tells the agent to use {tool}"
+            # The tools used to be "COMPLETE" and "ESCALATE": a prompt that still said
+            # so would name a tool the agent does not have.
+            assert not re.search(rf"\b{tool.upper()}\b", text), f"{stack}: the prompt calls {tool} {tool.upper()}"

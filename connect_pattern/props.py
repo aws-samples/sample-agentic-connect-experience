@@ -140,7 +140,7 @@ class ConnectPatternProps:
 
     @dataclass
     class EscalationQueue:
-        """The queue the ``ESCALATE`` tool hands contacts to.
+        """The queue the ``Escalate`` tool hands contacts to.
 
         ``hold_prompt`` is the audio a caller hears while waiting for a person:
         the name of a prompt of the instance. The default is the music the

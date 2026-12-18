@@ -3,6 +3,7 @@
 
     python scripts/try_agent.py --contact last "My charger does not connect to the internet"
     python scripts/try_agent.py --contact last --experience ChargerDoctor "My charger shows an error" "Yes, restart it"
+    python scripts/try_agent.py --contact last --experience FrontDoor "My charger shows an error" "Yes, restart it" "No, thanks"
     python scripts/try_agent.py --contact last --agent SelfServiceOrchestratorChat
     python scripts/try_agent.py --contact last --forms latest,version,unqualified "..."
 
@@ -15,6 +16,10 @@ Several sentences are one conversation: each is said once the agent has
 answered the one before, as a caller would. That is how to reach a tool the
 agent only uses after the caller agrees to something. What is left unsaid
 when the agent ends the conversation is listed.
+
+An agent can hand the conversation to another agent, which answers from then
+on and gives it back when it is done. The agents that answered are then
+listed in order, and every tool is shown with the agent that called it.
 
 ``--forms`` runs the same conversation under each way of naming the agent:
 
@@ -70,7 +75,7 @@ SESSIONS = {
 
 # How long the agent gets to finish its turn, and to write its trace.
 TURN_SECONDS = 90
-TRACE_ATTEMPTS = 8
+TRACE_ATTEMPTS = 10
 SECONDS_BETWEEN_ATTEMPTS = 3
 
 
@@ -200,24 +205,54 @@ def is_over(replies):
     return not replies or (replies[-1].get("conversationState") or {}).get("status") != "READY"
 
 
-def tool_steps(qconnect, assistant_id, session_id, turns=1):
-    """Every tool the agent called in the session, from its trace, which is
-    written a few seconds after each turn: (tool, status, result or error)."""
-    spans = []
+def read_trace(qconnect, assistant_id, session_id, turns=1):
+    """The trace of the session, in order, once it is whole.
+
+    It is written a few seconds after each turn. It is whole when it has an
+    agent turn for everything that was said and has stopped growing: an agent
+    that hands the conversation over makes several turns out of one thing the
+    caller says.
+    """
+    spans, before = [], -1
 
     for attempt in range(TRACE_ATTEMPTS):
         spans = list(diagnosis.pages(qconnect, "list_spans", "spans", assistantId=assistant_id, sessionId=session_id))
 
-        # The trace has one "invoke_agent" for every turn of the agent.
-        if sum(span.get("spanName") == "invoke_agent" for span in spans) >= turns:
+        # A turn the caller started has no parent; one that an agent started
+        # by handing the conversation over has.
+        answered = sum(span.get("spanName") == "invoke_agent" and not span.get("parentSpanId") for span in spans)
+
+        if answered >= turns and len(spans) == before:
             break
+
+        before = len(spans)
 
         if attempt < TRACE_ATTEMPTS - 1:
             time.sleep(SECONDS_BETWEEN_ATTEMPTS)
 
+    return sorted(spans, key=lambda span: span.get("startTimestamp") or diagnosis.EARLIEST)
+
+
+def who_answered(spans):
+    """The agents that took a turn, in order. More than one means that the
+    conversation was handed over."""
+    agents = []
+
+    for span in spans:
+        name = span.get("attributes", {}).get("aiAgentName")
+
+        if span.get("spanName") == "invoke_agent" and name and agents[-1:] != [name]:
+            agents.append(name)
+
+    return agents
+
+
+def tool_steps(spans):
+    """Every tool that was called in the session: (tool, status, result or
+    error, the agent that called it)."""
     steps = []
 
-    for span in sorted(spans, key=lambda span: span.get("startTimestamp") or diagnosis.EARLIEST):
+    for span in spans:
         if span.get("spanName") != "execute_tool":
             continue
 
@@ -226,9 +261,12 @@ def tool_steps(qconnect, assistant_id, session_id, turns=1):
         tool = next((value["toolUse"].get("name") for value in values("inputMessages") if "toolUse" in value), "?")
         result = next((value["toolResult"] for value in values("outputMessages") if "toolResult" in value), None)
 
-        steps.append((tool, span.get("status"), span.get("statusDescription") or diagnosis.short(result, 240)))
+        steps.append((
+            tool, span.get("status"), span.get("statusDescription") or diagnosis.short(result, 240),
+            attributes.get("aiAgentName"),
+        ))
 
-    return steps, spans
+    return steps
 
 
 def print_turn(replies):
@@ -324,25 +362,36 @@ def try_agent(arguments, session=None):
             for message in unsaid:
                 print(f"   not said, the conversation was over: {message}")
 
-            steps, spans = tool_steps(qconnect, assistant_id, session_id, turns=len(said))
+            spans = read_trace(qconnect, assistant_id, session_id, turns=len(said))
+            steps, agents = tool_steps(spans), who_answered(spans)
             results[run] = {
                 "session": session_id, "said": said, "not_said": unsaid,
-                "replies": every_reply, "tools": steps, "spans": spans,
+                "replies": every_reply, "answered_by": agents, "tools": steps, "spans": spans,
             }
 
-            print("   tools the agent called:" if steps else "   the agent called no tool (or its trace is not there yet)")
+            handed_over = len(agents) > 1
 
-            for tool, status, detail in steps:
-                print(f"     {tool}: {status}  {detail}")
+            if handed_over:
+                print(f"   who answered: {', then '.join(agents)}")
+
+            if not steps:
+                print("   no tool was called (or the trace is not there yet)")
+            else:
+                print("   tools the agents called:" if handed_over else "   tools the agent called:")
+
+            for tool, status, detail, agent in steps:
+                print(f"     {tool}{' (' + str(agent) + ')' if handed_over else ''}: {status}  {detail}")
 
     print("\n== In short")
 
     for run, result in results.items():
         tools = "; ".join(
             f"{tool} {status}" + (f" ({detail})" if status != "OK" else "")
-            for tool, status, detail in result.get("tools", [])
+            for tool, status, detail, _ in result.get("tools", [])
         ) or "no tool called"
-        print(f"   {run}: {'could not be run: ' + result['error'] if 'error' in result else tools}")
+        agents = result.get("answered_by", [])
+        handed_over = f"{' → '.join(agents)}: " if len(agents) > 1 else ""
+        print(f"   {run}: {'could not be run: ' + result['error'] if 'error' in result else handed_over + tools}")
 
     with open(arguments.output, "w", encoding="utf-8") as file:
         json.dump(results, file, indent=2, default=str, ensure_ascii=False)

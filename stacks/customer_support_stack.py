@@ -1,6 +1,8 @@
 """Customer support: answers questions from the support articles.
 
-This is the experience that answers the phone number.
+Callers reach it through the front door, which answers the phone number and
+hands them over. The outbound caller of the shared stack reaches it too:
+{"customer_phone": "+34600000000", "experience": "CustomerSupport"}
 """
 
 from aws_cdk import Stack
@@ -26,5 +28,4 @@ class CustomerSupportStack(Stack):
             knowledge_base=shared.support_articles,
             languages=read_json(CONTENT_PATH / "languages.json"),
             time_zone=TIME_ZONE,
-            phone_number=shared.connect_pattern.phone_number,
         )

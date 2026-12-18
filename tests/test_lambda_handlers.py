@@ -6,6 +6,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import load_handler
+from test_diagnose_call import AGENT, AGENT_ID, INSTANCE_ID, PROFILE_ID, StandInClient
 
 SESSION_ARN = "arn:aws:wisdom:us-east-1:111122223333:session/assistant-1/session-1"
 
@@ -449,3 +450,204 @@ def test_profile_finder_has_nothing_to_delete(profile_finder):
         "PhysicalResourceId": "arn:previous",
     }
 
+
+# --- Security profile of an AI agent, or of a published version of it -----------------------------
+
+class AgentProfiles:
+    """What Connect keeps: the security profiles under each ARN of an agent.
+    It refuses what Connect refused in an account."""
+
+    def __init__(self, attached=(), not_now=0, not_now_code="ResourceNotFoundException", refuse=None, cannot_list=False):
+        self.attached = set(attached)       # (ARN, profile ID)
+        self.not_now, self.not_now_code = not_now, not_now_code
+        self.refuse = refuse
+        self.cannot_list = cannot_list
+
+    @staticmethod
+    def _error(code, message, operation):
+        return ClientError({"Error": {"Code": code, "Message": message}}, operation)
+
+    def _associate(self, InstanceId, EntityType, EntityArn, SecurityProfiles):
+        assert (InstanceId, EntityType) == (INSTANCE_ID, "AI_AGENT")
+
+        # "…/<agent ID>:$LATEST:1" is not the ARN of anything.
+        if EntityArn.rsplit("/", 1)[1].count(":") > 1:
+            raise self._error("InvalidParameterException", "Invalid parameters for GetAiAgent", "AssociateSecurityProfiles")
+
+        if self.refuse:
+            raise self._error(self.refuse, "not allowed", "AssociateSecurityProfiles")
+
+        if self.not_now:
+            self.not_now -= 1
+            raise self._error(self.not_now_code, "not now", "AssociateSecurityProfiles")
+
+        self.attached |= {(EntityArn, profile["Id"]) for profile in SecurityProfiles}
+
+        return {}
+
+    def _disassociate(self, InstanceId, EntityType, EntityArn, SecurityProfiles):
+        pairs = {(EntityArn, profile["Id"]) for profile in SecurityProfiles}
+
+        if not pairs <= self.attached:
+            raise self._error(
+                "InvalidParameterException", "Can only disassociate security profile ids associated to the entity.",
+                "DisassociateSecurityProfiles",
+            )
+
+        self.attached -= pairs
+
+        return {}
+
+    def _list(self, InstanceId, EntityType, EntityArn, **_):
+        if self.cannot_list:
+            raise self._error("AccessDeniedException", "not allowed", "ListEntitySecurityProfiles")
+
+        return {"SecurityProfiles": [{"Id": profile} for arn, profile in sorted(self.attached) if arn == EntityArn]}
+
+    def client(self):
+        return StandInClient("connect", {
+            "associate_security_profiles": self._associate,
+            "disassociate_security_profiles": self._disassociate,
+            "list_entity_security_profiles": self._list,
+        })
+
+
+def _binder(monkeypatch, **state):
+    module = load_handler("connect_pattern/assets/func_bind_agent_profile/index.py")
+    profiles = AgentProfiles(**state)
+    monkeypatch.setattr(module, "connect", profiles.client())
+    monkeypatch.setattr(module, "SECONDS_BETWEEN_ATTEMPTS", 0)
+
+    return module, profiles
+
+
+def _bind(agent_arn=f"{AGENT}:$LATEST", version=None, request_type="Create", physical_id=None):
+    properties = {"ServiceToken": "arn:function", "InstanceId": INSTANCE_ID, "AgentArn": agent_arn, "SecurityProfileId": PROFILE_ID}
+
+    if version is not None:
+        properties["VersionNumber"] = version
+
+    event = {"RequestType": request_type, "ResourceProperties": properties}
+
+    if physical_id:
+        event["PhysicalResourceId"] = physical_id
+
+    return event
+
+
+# As CloudFormation gives the ARN of an agent, without a qualifier, and as a version of it.
+@pytest.mark.parametrize("agent_arn", [f"{AGENT}:$LATEST", AGENT, f"{AGENT}:7"])
+# CloudFormation hands a number over as text, written either way.
+@pytest.mark.parametrize("version", ["2", "2.0"])
+def test_binder_attaches_the_profile_to_the_version_a_handoff_names(monkeypatch, agent_arn, version):
+    """An agent that is handed a conversation gets its permissions from the
+    profile on the ARN of that version: "…/<agent ID>:<number>" (seen in an
+    account). The number goes where the qualifier is, not after it."""
+    binder, profiles = _binder(monkeypatch)
+
+    answer = binder.handler(_bind(agent_arn, version), None)
+
+    assert profiles.attached == {(f"{AGENT}:2", PROFILE_ID)}
+    assert answer == {
+        "PhysicalResourceId": f"{AGENT}:2/{PROFILE_ID}",
+        # How the hand-off names the agent, and what the profile is on.
+        "Data": {"EntityArn": f"{AGENT}:2", "AgentVersion": f"{AGENT_ID}:2"},
+    }
+
+
+@pytest.mark.parametrize("agent_arn", [f"{AGENT}:$LATEST", AGENT])
+def test_binder_attaches_the_profile_to_the_agent_without_a_version(monkeypatch, agent_arn):
+    """The ARN without a qualifier is where Connect looks when the agent is
+    called by a contact flow."""
+    binder, profiles = _binder(monkeypatch)
+
+    answer = binder.handler(_bind(agent_arn), None)
+
+    assert profiles.attached == {(AGENT, PROFILE_ID)}
+    assert answer == {"PhysicalResourceId": f"{AGENT}/{PROFILE_ID}", "Data": {"EntityArn": AGENT}}
+
+
+def test_binder_leaves_a_profile_that_is_already_there(monkeypatch):
+    binder, profiles = _binder(monkeypatch, attached={(f"{AGENT}:2", PROFILE_ID)})
+
+    answer = binder.handler(_bind(version="2"), None)
+
+    assert [method for method, _ in binder.connect.calls] == ["list_entity_security_profiles"]
+    assert answer["PhysicalResourceId"] == f"{AGENT}:2/{PROFILE_ID}"
+
+
+@pytest.mark.parametrize("code", [
+    "ResourceNotFoundException",                # the version was published a moment ago
+    "ResourceConflictException",                # the agent's profiles are being changed by another request
+    "ConditionalOperationFailedException",
+    "AccessDeniedException",                    # the function's permissions were granted a moment ago
+])
+def test_binder_tries_again_when_connect_says_not_now(monkeypatch, code):
+    binder, profiles = _binder(monkeypatch, not_now=2, not_now_code=code)
+
+    binder.handler(_bind(version="2"), None)
+
+    assert profiles.attached == {(f"{AGENT}:2", PROFILE_ID)}
+    assert [method for method, _ in binder.connect.calls].count("associate_security_profiles") == 3
+
+
+def test_binder_fails_the_deployment_when_the_profile_cannot_be_attached(monkeypatch):
+    binder, profiles = _binder(monkeypatch, refuse="InvalidParameterException")
+
+    with pytest.raises(ClientError, match="InvalidParameterException"):
+        binder.handler(_bind(version="2"), None)
+
+    assert profiles.attached == set()
+    # Not a case for trying again.
+    assert [method for method, _ in binder.connect.calls].count("associate_security_profiles") == 1
+
+
+def test_binder_attaches_the_profile_when_it_cannot_tell_whether_it_is_there(monkeypatch):
+    binder, profiles = _binder(monkeypatch, cannot_list=True)
+
+    binder.handler(_bind(version="2"), None)
+
+    assert profiles.attached == {(f"{AGENT}:2", PROFILE_ID)}
+
+
+def test_binder_moves_the_profile_to_a_new_version_in_two_steps(monkeypatch):
+    """A new version is a new resource to CloudFormation: it is created, the
+    agent that hands over is pointed to it, and only then is the one before
+    deleted. Callers keep an agent that works throughout."""
+    binder, profiles = _binder(monkeypatch)
+    first = binder.handler(_bind(version="1"), None)["PhysicalResourceId"]
+
+    second = binder.handler(_bind(version="2", request_type="Update", physical_id=first), None)["PhysicalResourceId"]
+
+    assert second != first
+    assert profiles.attached == {(f"{AGENT}:1", PROFILE_ID), (f"{AGENT}:2", PROFILE_ID)}
+
+    # The properties of a delete are the ones of the resource that goes; the ID says what to remove.
+    answer = binder.handler(_bind(version="1", request_type="Delete", physical_id=first), None)
+
+    assert answer == {"PhysicalResourceId": first}
+    assert profiles.attached == {(f"{AGENT}:2", PROFILE_ID)}
+
+
+@pytest.mark.parametrize("physical_id", [
+    f"{AGENT}:2/{PROFILE_ID}",                       # the version is gone, or the profile was never attached
+    "FrontDoorStack-OrdersVersionProfile-1A2B3C",    # the ID CloudFormation makes up when the creation failed
+])
+def test_binder_never_fails_a_delete(monkeypatch, physical_id):
+    """A failure here leaves a deployment that cannot roll back and a stack
+    that cannot be deleted."""
+    binder, profiles = _binder(monkeypatch)
+
+    assert binder.handler(_bind(version="2", request_type="Delete", physical_id=physical_id), None) == {
+        "PhysicalResourceId": physical_id,
+    }
+    assert profiles.attached == set()
+
+
+def test_binder_gives_up_when_connect_keeps_saying_not_now(monkeypatch):
+    binder, profiles = _binder(monkeypatch, not_now=100)
+
+    with pytest.raises(ClientError, match="ResourceNotFoundException"):
+        binder.handler(_bind(version="2"), None)
+
+    assert [method for method, _ in binder.connect.calls].count("associate_security_profiles") == binder.ATTEMPTS

@@ -8,6 +8,11 @@ that always go together:
 - the language rows it greets and speaks with, one per country code;
 - the contact flow that connects a caller to that agent.
 
+An experience can also hand its callers to other experiences (``Handoff``):
+its agent finds out what the caller needs and passes the conversation to the
+agent that deals with it. That is how one phone number reaches several
+experiences.
+
 Nothing here knows what the agent is for. The use case is entirely in what is
 passed in: the prompt, the tools, the documents and the language rows.
 
@@ -16,6 +21,9 @@ An experience creates everything it owns under itself and only reads from the
 stack of its own, which is then deployed and destroyed independently.
 """
 
+import hashlib
+import json
+from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence
 
 from aws_cdk import (
@@ -27,7 +35,18 @@ from aws_cdk import (
 )
 from constructs import Construct
 
-from .agents import create_agent, create_agent_security_profile
+from .agents import (
+    COMPLETE_TOOL,
+    ESCALATE_TOOL,
+    MAX_HANDOFFS,
+    bind_security_profile,
+    create_agent,
+    create_agent_security_profile,
+    create_profile_binder,
+    publish_for_handoff,
+    security_profile_id,
+    set_handoffs,
+)
 from .construct import ConnectPattern
 from .contact_flows import (
     AGENTIC_VOICE_FLOW_PATH,
@@ -41,6 +60,25 @@ from .knowledge_base import KnowledgeBase
 from .mcp_tools import register_lambda_tool
 from .props import ConnectPatternProps
 from .voice import TurnTaking, set_voice_designer_metadata, set_voice_parameters
+
+
+@dataclass(frozen=True)
+class Handoff:
+    """Another experience this one can hand its callers to.
+
+    The agent of the other experience then talks to the caller, with its own
+    prompt and its own tools, until it is done or needs a person. It then
+    gives the conversation back, and this experience's agent ends the call or
+    escalates it.
+
+    ``when`` is all this experience's agent knows about the other one: when to
+    pass the caller on, and what the other agent does and does not do
+    ("Transfer the customer to this agent when they ask where an order is.
+    The agent looks the order up. Do not use it for returns.").
+    """
+
+    experience: "Experience"
+    when: str
 
 
 class Experience(Construct):
@@ -58,6 +96,7 @@ class Experience(Construct):
             tools: Sequence[ConnectPatternProps.McpTool] = (),
             knowledge_base: Optional[KnowledgeBase] = None,
             phone_number: Optional[connect.CfnPhoneNumber] = None,
+            handoffs: Sequence[Handoff] = (),
             turn_taking: Optional[TurnTaking] = None,
             fallback_country_code: Optional[str] = None,
             flow_template: Optional[str] = None,
@@ -82,6 +121,11 @@ class Experience(Construct):
         :param knowledge_base: documents the agent can search.
         :param phone_number: a phone number this experience answers. A number
             is answered by one experience.
+        :param handoffs: the experiences this one can hand its callers to, at
+            most five. They can be in other stacks, and they cannot hand
+            callers on themselves: Connect allows one level. Deploy the stack
+            of this experience after changing one of them, so that callers
+            who are handed over get the change.
         :param turn_taking: how the bot listens in this experience. Defaults
             to the turn-taking of the pattern's voice profile.
         :param fallback_country_code: the language row used when the caller's
@@ -96,6 +140,9 @@ class Experience(Construct):
 
         self.name = name or construct_id
         self.pattern = pattern
+        self.handoffs = tuple(handoffs)
+
+        self._check_handoffs()
 
         fallback_country_code = fallback_country_code or pattern.country_code_detection_fallback
 
@@ -149,11 +196,24 @@ class Experience(Construct):
             name_suffix=name_suffix,
         )
 
-        create_agent_security_profile(
+        self.security_profile, profile_binding = create_agent_security_profile(
             self, pattern.instance, self.agent, mcp_tools,
             name=f"{self.name}Agent",
             name_suffix=name_suffix,
         )
+
+        # Changes when the agent does: its prompt, its model, its tools.
+        self.fingerprint = hashlib.sha256(json.dumps(
+            Stack.of(self).resolve({
+                "prompt": prompt,
+                "model": model_id,
+                "configuration": self.agent.configuration,
+            }),
+            sort_keys=True,
+        ).encode()).hexdigest()[:8]
+
+        if self.handoffs:
+            self._hand_callers_over(after=profile_binding)
 
         self.contact_flow = self._create_contact_flow(
             template=flow_template,
@@ -165,6 +225,86 @@ class Experience(Construct):
 
         if phone_number:
             self.answer_calls_to(phone_number)
+
+    def _check_handoffs(self) -> None:
+        """What Connect refuses, said before anything is deployed."""
+        if len(self.handoffs) > MAX_HANDOFFS:
+            raise ValueError(
+                f"Experience '{self.name}' hands callers to {len(self.handoffs)} experiences; "
+                f"Connect allows {MAX_HANDOFFS}."
+            )
+
+        names = [handoff.experience.name for handoff in self.handoffs]
+
+        for handoff in self.handoffs:
+            other = handoff.experience
+
+            if other.pattern is not self.pattern:
+                raise ValueError(
+                    f"Experience '{self.name}' cannot hand callers to '{other.name}': "
+                    f"it belongs to another ConnectPattern."
+                )
+
+            if other.handoffs:
+                raise ValueError(
+                    f"Experience '{self.name}' cannot hand callers to '{other.name}', which hands "
+                    f"callers on itself: Connect allows one level of hand-offs."
+                )
+
+            if names.count(other.name) > 1:
+                raise ValueError(f"Experience '{self.name}' hands callers to '{other.name}' more than once.")
+
+            if not handoff.when.strip():
+                raise ValueError(
+                    f"Experience '{self.name}' does not say when to hand callers to '{other.name}'. "
+                    f"What 'when' says is all its agent knows about the other one."
+                )
+
+    def _hand_callers_over(self, *, after: Construct) -> None:
+        """Make the agent able to pass the conversation to the agents of
+        ``self.handoffs`` (what Connect asks of a hand-off is in ``agents.py``).
+
+        Everything is created here, under the experience that hands over, and
+        nothing under the others: they are only read."""
+        pattern = self.pattern
+        binder = create_profile_binder(self, pattern.instance, pattern.assistant)
+        targets = []
+
+        # One at a time: every one of these changes the security profiles of
+        # this experience's agent.
+        previous = after
+
+        for handoff in self.handoffs:
+            other = handoff.experience
+            profile_id = security_profile_id(other.security_profile)
+
+            targets.append((
+                publish_for_handoff(
+                    self, binder, pattern.instance, pattern.assistant,
+                    name=other.name,
+                    agent=other.agent,
+                    profile_id=profile_id,
+                    fingerprint=other.fingerprint,
+                ),
+                handoff.when,
+            ))
+
+            # A tool the other agent calls is also checked against the
+            # security profiles of the agent that handed over. The other
+            # agent's profile is lent to this one where it was when that
+            # worked: on the agent and on its published version.
+            for where, version_number in (("Agent", None), ("Version", self.agent_version.attr_version_number)):
+                binding = bind_security_profile(
+                    self, f"{other.name}ProfileOn{where}", binder, pattern.instance,
+                    agent_arn=self.agent.attr_ai_agent_arn,
+                    profile_id=profile_id,
+                    version_number=version_number,
+                )
+                binding.node.add_dependency(previous)
+                binding.node.add_dependency(self.agent_version)
+                previous = binding
+
+        set_handoffs(self.agent, targets)
 
     def _create_contact_flow(
             self,
@@ -197,6 +337,8 @@ class Experience(Construct):
           input": the agent, the session, and the turn-taking
         - ``"${VOICE_PARAMETERS}"``: the "Set voice" parameters of the voice provider
         - ``"${TTS_PARAMETERS}"``: what the flow designer needs to display "Set voice"
+        - ``${COMPLETE_TOOL}`` and ``${ESCALATE_TOOL}``: the names of the two tools
+          with which the agent gives the contact back to the flow, to branch on
         """
         pattern = self.pattern
         secret = pattern.voice_provider_secret
@@ -227,6 +369,8 @@ class Experience(Construct):
                 secret.secret_arn if secret else None,
             ),
             "TTS_PARAMETERS": set_voice_designer_metadata(pattern.voice_provider),
+            "COMPLETE_TOOL": COMPLETE_TOOL,
+            "ESCALATE_TOOL": ESCALATE_TOOL,
             "CONTACT_FLOW_NAME": self.name,
             "DATA_TABLE_NAME": self.data_table.name,
             "DATA_TABLE_ID": Fn.select(3, Fn.split("/", self.data_table.attr_arn)),

@@ -3,7 +3,7 @@
 Reusable CDK constructs for building agentic Amazon Connect experiences with knowledge-base retrieval, MCP tool calling via Bedrock AgentCore Gateways, dynamic multi-language voice with Deepgram and ElevenLabs integration, and both inbound and campaign-style outbound flows.
 
 - `ConnectPattern` creates what a contact center has one of: the Connect instance, the Lex bot, the AI agents assistant, the voice.
-- `Experience` adds one thing callers can do: an AI agent, the languages it speaks, and the contact flow that connects a caller to it.
+- `Experience` adds one thing callers can do: an AI agent, the languages it speaks, and the contact flow that connects a caller to it. An experience can hand its callers to other experiences, so that one conversation reaches several agents.
 - `KnowledgeBase` and `OutboundCaller` add documents an agent can search, and a way to call customers.
 
 The constructs know nothing about any particular business. What an agent is for is entirely in what you pass in: a prompt, tools, documents and language rows. This repository contains the constructs plus a sample app that uses them for a complete end-to-end demo — an EV charger contact center — deployed as one shared stack and one stack per experience.
@@ -22,6 +22,7 @@ The intent is that consumers describe what they want in a few lines and get a wo
   - [Multi-language support via Connect Data Tables](#multi-language-support-via-connect-data-tables)
   - [Automatic country-code extraction with fallback](#automatic-country-code-extraction-with-fallback)
   - [AI agents with knowledge base and MCP tools](#ai-agents-with-knowledge-base-and-mcp-tools)
+  - [Hand-offs between experiences](#hand-offs-between-experiences)
   - [One stack per experience](#one-stack-per-experience)
 - [Repository layout](#repository-layout)
 - [Sample app walkthrough](#sample-app-walkthrough)
@@ -56,6 +57,7 @@ Provisioning a modern Connect experience today means stitching together a dozen 
 - Creates a Connect Security Profile for the AI agent with `Wisdom.View` and one MCP application permission per registered tool, then associates the profile with the AI agent (which the underlying CFN types don't natively support).
 - Creates the Data Table that holds the experience's language rows.
 - Creates the contact flow, and optionally makes it answer a phone number.
+- Optionally lets the agent hand the conversation to the agents of other experiences, and sets up what Connect asks of a hand-off: a published version of each of those agents and the security profile associations on both sides.
 
 `KnowledgeBase` stands up an AppIntegrations `DataIntegration` on an S3 bucket, a Wisdom knowledge base, and the assistant association. `OutboundCaller` is a Lambda function that places an outbound call into any experience.
 
@@ -88,11 +90,13 @@ flowchart TD
     GW --> ToolFn[Tool Lambda<br/>implementation]
     ToolFn -.-> Data[("DynamoDB /<br/>your data")]
 
-    Agent -->|COMPLETE tool| End([Disconnect])
-    Agent -->|ESCALATE tool| Escalate[[Escalation Queue<br/>hold music → human agent]]
+    Agent -->|Complete tool| End([Disconnect])
+    Agent -->|Escalate tool| Escalate[[Escalation Queue<br/>hold music → human agent]]
 ```
 
-The interaction loop between `Get customer input`, the Q in Connect assistant, and the orchestration agent runs once per customer utterance and keeps looping until the agent invokes one of the two `RETURN_TO_CONTROL` tools (`COMPLETE` or `ESCALATE`) that hand control back to the contact flow.
+The interaction loop between `Get customer input`, the Q in Connect assistant, and the orchestration agent runs once per customer utterance and keeps looping until the agent invokes one of the two `RETURN_TO_CONTROL` tools (`Complete` or `Escalate`) that hand control back to the contact flow. Those are the names Connect reserves for the two tools; an agent needs them under exactly these names to be handed a conversation by another agent.
+
+When the agent hands the conversation to the agent of another experience, the caller stays in the same flow and the loop goes on: the other agent answers from then on, with its own tools, until it gives the conversation back. See [Hand-offs between experiences](#hand-offs-between-experiences).
 
 For outbound flows the top of the diagram is different — the `OutboundCaller` Lambda calls `StartOutboundVoiceContact` to place the call, and the country-code extractor reads the destination number rather than the caller number — but everything from `Set voice` downwards is identical.
 
@@ -215,6 +219,41 @@ The sample app demonstrates the three combinations:
 - `TechnicianVisitAgent` uses only an MCP tool — a Lambda function backed by DynamoDB that records the customer's chosen technician-visit availability windows and is exposed to the agent as `UPDATE_TECHNICIAN_VISIT`.
 - `ChargerDoctorAgent` uses both — it reads the caller's charger with one tool, looks the error up in the knowledge base, and restarts the charger with a second tool once the caller agrees.
 
+### Hand-offs between experiences
+
+An experience can pass its callers to other experiences. Its agent finds out what the caller needs and hands the conversation to the agent that deals with it. That agent talks to the caller from then on, with its own prompt and its own tools, and gives the conversation back when it is done or when the caller needs a person. The caller hears one voice throughout, and is not transferred to another contact flow.
+
+```python
+Experience(
+    self, "FrontDesk",
+    pattern=connect_pattern,
+    prompt=voice_agent_prompt(role=..., instructions=...),
+    languages=languages,
+    time_zone="America/New_York",
+    handoffs=[
+        Handoff(orders, when="Transfer the customer to this agent when they want to order. The agent takes the order."),
+        Handoff(returns, when="Transfer the customer to this agent when something was wrong with what they got."),
+    ],
+)
+```
+
+`when` is all the agent knows about the other one, so say when to pass the caller on and what the other agent does and does not do. The other agent gets the conversation so far and the session variables (the caller's language and number).
+
+The experiences that callers are handed to are ordinary experiences. Nothing is added to them, they can be in other stacks, and they still work on their own.
+
+Connect asks four things of a hand-off, and each one fails in its own way when it is missing. The construct takes care of all four:
+
+| What Connect asks | Without it | What the construct does |
+|---|---|---|
+| The hand-off names a published version of the other agent, `<agent ID>:<version number>` | The agent is refused: "must reference an immutable numeric version" | Publishes a version of the other agent and names it |
+| The other agent has the reserved `Complete` tool | The agent is refused: "must configure the reserved 'Complete' RETURN_TO_CONTROL tool" | Every experience's two tools are called `Complete` and `Escalate` |
+| The other agent's security profile is on the ARN of that version | Its tool calls fail: "could not obtain an authorization token for the AI agent" | Associates the profile with that version |
+| The security profiles of the agent that hands over allow the tools the other agent uses | Its tool calls fail: "Tool is not allowed" | Associates the other agents' profiles with the agent that hands over |
+
+All of this belongs to the experience that hands over. A version does not change once it is published, so when you change an experience that callers are handed to, deploy the stack of the experience that hands over as well: it publishes a new version of the changed agent and names that one.
+
+Connect's limits apply: an agent can hand over to five others, and an agent that is handed a conversation cannot hand it on. The construct refuses both at synth time. The Connect documentation asks for an instance on the Connect Customer tier for hand-offs between AI agents.
+
 ### One stack per experience
 
 An `Experience` creates everything it owns under itself and only reads from the `ConnectPattern`. It can therefore live in a stack of its own:
@@ -222,14 +261,18 @@ An `Experience` creates everything it owns under itself and only reads from the 
 ```
 AgenticConnectStack      ConnectPattern: instance, Lex bot, assistant, voice, queue, phone number
    ▲        ▲       ▲
-   │        │       └── ChargerDoctorStack      one Experience, its tools and its data
-   │        └────────── TechnicianVisitStack    one Experience, its tool and its data
-   └─────────────────── CustomerSupportStack    one Experience
+   │        │       └── ChargerDoctorStack      one Experience, its tools and its data    ◄─┐
+   │        └────────── TechnicianVisitStack    one Experience, its tool and its data     ◄─┤
+   └─────────────────── CustomerSupportStack    one Experience                            ◄─┤
+                                                                                            │
+                        FrontDoorStack          one Experience: answers the number, hands  ─┘
+                                                callers to those three
 ```
 
 - **You choose what is deployed by choosing stacks.** `cdk deploy ChargerDoctorStack` adds that experience (and deploys the shared stack first if needed). `cdk destroy ChargerDoctorStack` removes it and nothing else.
 - **A failed experience does not touch the others.** Its stack rolls back on its own.
 - **The shared stack never depends on an experience.** CDK turns what an experience reads (the instance, the assistant, the bot alias…) into CloudFormation exports of the shared stack. The usual rule for exports applies: the shared stack cannot change or remove a value while an experience stack still imports it.
+- **An experience that hands callers over depends on the ones it hands them to.** `cdk deploy FrontDoorStack` deploys the other three first, and they cannot be destroyed while `FrontDoorStack` exists.
 
 Putting every experience in the same stack as the pattern works just as well for a small deployment.
 
@@ -250,7 +293,7 @@ Putting every experience in the same stack as the pattern works just as well for
 │   ├── lex_bot.py                      Lex V2 bot, locale build, version and alias
 │   ├── data_tables.py                  Language tables (one row per country code)
 │   ├── mcp_tools.py                    Lambda functions as MCP tools (AgentCore Gateway)
-│   ├── agents.py                       AI prompts, orchestration agents, security profiles
+│   ├── agents.py                       AI prompts, orchestration agents, security profiles, hand-offs
 │   ├── contact_flows.py                Contact flow templates and their placeholders
 │   ├── functions.py                    Lambdas every flow invokes
 │   └── assets/                         Lambdas and flow templates shipped with the constructs
@@ -260,6 +303,7 @@ Putting every experience in the same stack as the pattern works just as well for
 │       ├── func_update_session_data/
 │       ├── func_start_outbound_call/
 │       ├── func_find_profile/          Finds by name what an instance is created with (profiles, prompts)
+│       ├── func_bind_agent_profile/    Associates a security profile with an agent or a version of it
 │       ├── func_gateway_audience_updater/
 │       └── lex_bot_build/
 ├── stacks/                             The sample app
@@ -267,11 +311,13 @@ Putting every experience in the same stack as the pattern works just as well for
 │   ├── customer_support_stack.py       Experience: answers from the support articles
 │   ├── technician_visit_stack.py       Experience: records a technician visit with one tool
 │   ├── charger_doctor_stack.py         Experience: diagnoses and restarts a charger with two tools
+│   ├── front_door_stack.py             Experience: hands each caller to one of the other three
 │   └── common.py                       Settings the sample stacks share
 ├── assets/                             The sample's content, one folder per experience
 │   ├── customer_support/               prompt.yaml, languages.json, docs/ (24 KB articles)
 │   ├── technician_visit/               prompt.yaml, languages.json, tool_schema.json, tool/
-│   └── charger_doctor/                 role.txt, instructions.txt, languages.json, tool schemas, tools/
+│   ├── charger_doctor/                 role.txt, instructions.txt, languages.json, tool schemas, tools/
+│   └── front_door/                     role.txt, instructions.txt, languages.json, handoffs.json
 ├── scripts/
 │   ├── diagnose_call.py                Why did the agent fail on a call? (read-only)
 │   └── try_agent.py                    Talk to an agent and see which tools it calls, without a phone
@@ -284,11 +330,12 @@ Nothing under `connect_pattern/` knows about EV chargers, or about any other bus
 
 The sample app is an EV charger contact center. `AgenticConnectStack` holds what is shared: the `ConnectPattern`, a `KnowledgeBase` built from `assets/customer_support/docs`, and an `OutboundCaller`. Each experience is a stack with one `Experience`:
 
-- **Customer support** (`CustomerSupportStack`, inbound). The claimed phone number is answered by the `CustomerSupport` contact flow, which classifies the caller's country code, loads the language row, greets in the caller's language, and routes to the `CustomerSupportAgent` orchestration agent. The agent uses the knowledge base to answer questions about the charger, the mobile app, error codes, warranty, and so on. `RETRIEVE`, `ESCALATE`, and `COMPLETE` tools are available on the agent.
-- **Technician visit** (`TechnicianVisitStack`, outbound). The outbound caller places a call into the `TechnicianVisit` flow. The flow greets the customer and hands off to `TechnicianVisitAgent`, which collects the customer's preferred availability windows and records them via the `UPDATE_TECHNICIAN_VISIT` MCP tool (a Lambda that writes to a DynamoDB table).
+- **Front door** (`FrontDoorStack`, inbound). The claimed phone number is answered by the `FrontDoor` contact flow, which classifies the caller's country code, loads the language row, greets in the caller's language, and routes to the `FrontDoorAgent` orchestration agent. That agent has no tools and no documents. It asks what the caller needs and hands the conversation to one of the other three agents, which then talks to the caller. When to pass a caller to which experience is one text per experience, in `assets/front_door/handoffs.json`. A caller with a charger error is handed to the charger doctor, one who wants a technician to the technician visit, and anyone else to customer support.
+- **Customer support** (`CustomerSupportStack`). `CustomerSupportAgent` uses the knowledge base to answer questions about the charger, the mobile app, error codes, warranty, and so on. `Retrieve`, `Escalate`, and `Complete` tools are available on the agent.
+- **Technician visit** (`TechnicianVisitStack`). Written as an outbound experience: the outbound caller places a call into the `TechnicianVisit` flow, which greets the customer and connects them to `TechnicianVisitAgent`. The agent collects the customer's preferred availability windows and records them via the `UPDATE_TECHNICIAN_VISIT` MCP tool (a Lambda that writes to a DynamoDB table).
 - **Charger doctor** (`ChargerDoctorStack`). One agent with the knowledge base and two MCP tools. It reads the live state of the caller's charger (`GET_CHARGER_STATUS`), explains the error code from the knowledge base, restarts the charger only after the caller agrees (`REBOOT_CHARGER`), and checks the result. It tells the caller it is checking before each tool call. The chargers are simulated: the first time a caller is looked up, a charger stopped by error `E008` is registered for their phone number, so anyone can try the whole conversation with no set-up.
 
-All three use the same construct with different content. This is the whole customer support experience:
+All four use the same construct with different content. This is the whole customer support experience:
 
 ```python
 Experience(
@@ -299,13 +346,30 @@ Experience(
     knowledge_base=shared.support_articles,
     languages=read_json(CONTENT_PATH / "languages.json"),
     time_zone=TIME_ZONE,
-    phone_number=shared.connect_pattern.phone_number,   # this experience answers the number
+)
+```
+
+And this is the front door, which answers the number and hands callers to the other three:
+
+```python
+Experience(
+    self, "FrontDoor",
+    pattern=shared.connect_pattern,
+    prompt=voice_agent_prompt(
+        role=(CONTENT_PATH / "role.txt").read_text(),
+        instructions=(CONTENT_PATH / "instructions.txt").read_text(),
+    ),
+    model_id=AGENT_MODEL_ID,
+    languages=read_json(CONTENT_PATH / "languages.json"),
+    time_zone=TIME_ZONE,
+    phone_number=shared.connect_pattern.phone_number,
+    handoffs=[Handoff(experience, when=when[experience.name]) for experience in experiences],
 )
 ```
 
 All experiences run the agentic voice flow shipped with the constructs (`connect_pattern/assets/flows/agentic_voice.json`), parametrized at synth time via placeholder substitution (`${WISDOM_ASSISTANT_ARN}`, `${AI_AGENT_VERSION_ARN}`, `${DATA_TABLE_ID}`, and so on).
 
-A phone number is answered by one experience. To try another one without moving the number, have it call you. The function name is the `OutboundCallerFunctionName` output of the shared stack:
+A phone number is answered by one experience: here the front door, which reaches the other three. To start a conversation with one of those directly, have it call you. The function name is the `OutboundCallerFunctionName` output of the shared stack:
 
 ```bash
 aws lambda invoke --function-name <OutboundCallerFunctionName> \
@@ -377,12 +441,13 @@ orders = Experience(
 | `tools` | no | Lambda functions the agent can call as MCP tools |
 | `knowledge_base` | no | A `KnowledgeBase` the agent can search |
 | `phone_number` | no | A phone number this experience answers. A number is answered by one experience |
+| `handoffs` | no | The experiences this one can hand its callers to: `Handoff(experience, when="…")`, at most five. See [Hand-offs between experiences](#hand-offs-between-experiences) |
 | `turn_taking` | no | How the bot listens in this experience, instead of the turn-taking of the voice profile |
 | `fallback_country_code` | no | The language row used when the caller's country has none, instead of the pattern's fallback |
 | `flow_template` | no | Your own contact flow template instead of the agentic voice flow |
 | `session_data` | no | `{{$.Custom.<name>}}` prompt variables and the flow values they take |
 
-It exposes `agent`, `data_table` and `contact_flow`.
+It exposes `agent`, `agent_version`, `security_profile`, `data_table` and `contact_flow`.
 
 The agent, its prompt, its security profile and its tool gateways have names that must be unique in the assistant, the instance or the account. Their names end in 8 characters taken from the ID of the experience's stack, which are new with every deployment. That is what lets you destroy an experience and deploy it again, including after a failed deployment that left something behind under the old name. The contact flow keeps the plain name, since that is what the outbound caller looks for.
 
@@ -455,7 +520,8 @@ Each experience stack:
 - 1 contact flow
 - Per tool: 1 AgentCore Gateway with a Lambda target, 1 AppIntegrations `MCP_SERVER` application, 1 Connect `APPLICATION` integration association (1 in `TechnicianVisitStack`, 2 in `ChargerDoctorStack`)
 - The experience's own Lambda functions and DynamoDB table (`TechnicianVisitStack`, `ChargerDoctorStack`)
-- In `CustomerSupportStack`, the association of the phone number with the flow
+- In `FrontDoorStack`, the association of the phone number with the flow
+- In `FrontDoorStack`, for each of the three agents it hands callers to: 1 published version of that agent and 3 security profile associations (the agent's profile with that version, and with the front door's agent and its version); and 1 Lambda function that makes those associations
 
 ## Prerequisites
 
@@ -480,6 +546,8 @@ cdk deploy CustomerSupportStack ChargerDoctorStack \
     --parameters AgenticConnectStack:ConnectAdminPassword=<your-admin-password>
 ```
 
+The phone number is answered by `FrontDoorStack`, which deploys the three experiences it hands callers to. An experience deployed without it is reached with the outbound caller or with `scripts/try_agent.py`.
+
 After the stacks settle, populate the provider's secret if using `voice_provider='deepgram'` or `voice_provider='elevenlabs'` (not needed with Amazon voices, or when the key was passed as `api_key` on the voice profile):
 
 ```bash
@@ -492,7 +560,7 @@ There is nothing to switch on in the Connect console afterwards. Earlier version
 
 `cdk deploy` prints three outputs of the shared stack: `PhoneNumber` (the claimed number), `OutboundCallerFunctionName`, and `ConnectLoginUrl` (where the admin user signs in; it contains the instance alias with its unique suffix).
 
-Then dial the claimed number to hit the customer support flow, or invoke the outbound caller with a `{"customer_phone": "+...", "experience": "TechnicianVisit"}` payload to be called by another experience. To take an escalated call, open the Contact Control Panel at `<ConnectLoginUrl>/ccp-v2/`, sign in as the admin user, let the browser use the microphone, and change the status at the top of the panel from Offline to Available. The admin user accepts calls automatically, so an escalated call connects by itself once the caller has been transferred.
+Then dial the claimed number: the front door answers, asks what you need and hands you to the experience that deals with it. Or invoke the outbound caller with a `{"customer_phone": "+...", "experience": "TechnicianVisit"}` payload to be called by one experience. To take an escalated call, open the Contact Control Panel at `<ConnectLoginUrl>/ccp-v2/`, sign in as the admin user, let the browser use the microphone, and change the status at the top of the panel from Offline to Available. The admin user accepts calls automatically, so an escalated call connects by itself once the caller has been transferred.
 
 ### Changing what is deployed
 
@@ -508,6 +576,13 @@ python scripts/try_agent.py --contact last --experience TechnicianVisit "Puedo e
 ```
 
 A contact flow names its agent as `…:$LATEST`, which is the agent and its prompt as they were last saved. A deployment saves them in place, and the next conversations use what was saved. Allow about a minute: Connect keeps what it read for some seconds, so a conversation started right after a change can still get the previous state. The same holds for the agent's own configuration, such as the instruction of a tool.
+
+A hand-off is the exception, because it names a published version of the other agent. After changing an experience that callers are handed to, deploy the stack of the experience that hands over. In the sample that is one command, since `FrontDoorStack` deploys the stacks it depends on first:
+
+```bash
+cdk deploy FrontDoorStack
+python scripts/try_agent.py --contact last --experience FrontDoor "Mi cargador muestra un error"
+```
 
 Each experience stack also publishes one version of its prompt and of its agent, when it creates them. They are not published again. The version number in an agent's trace is the number of that published version, whatever has been saved since, so it does not tell which prompt a conversation ran with. The system prompt in the trace does, and `try_agent.py` writes it to its output file.
 
@@ -547,11 +622,14 @@ To try an agent without picking up the phone, talk to it from the terminal:
 ```bash
 python scripts/try_agent.py --contact last "My charger does not connect to the internet"
 python scripts/try_agent.py --contact last --experience ChargerDoctor "My charger shows an error" "Yes, restart it"
+python scripts/try_agent.py --contact last --experience FrontDoor "My charger shows an error" "Yes, restart it" "No, thanks"
 ```
 
-It opens a session with the agent the way a contact flow does, sends each sentence the way the Lex bot sends what a caller says, and prints the agent's answers and every tool it called, with the result or the error of each. Several sentences are one conversation: each is said once the agent has answered the one before, which is how to reach a tool the agent only uses after the caller agrees. An agent can only run a tool in a session that has a contact, so `--contact last` puts the last call of the past 24 hours behind the session, and `--contact <id>` any other one. A call that has ended will do. The script creates a session and messages in the assistant, and nothing else.
+It opens a session with the agent the way a contact flow does, sends each sentence the way the Lex bot sends what a caller says, and prints the agent's answers and every tool it called, with the result or the error of each. Several sentences are one conversation: each is said once the agent has answered the one before, which is how to reach a tool the agent only uses after the caller agrees. An agent can only run a tool in a session that has a contact, so `--contact last` puts the last call of the past 24 hours behind the session, and `--contact <id>` any other one. A call that has ended will do. When the agent hands the conversation to another one, the script lists the agents that answered, in order, and shows every tool with the agent that called it. The script creates a session and messages in the assistant, and nothing else.
 
 A tool call that fails with "Target entity not found" means Connect found no security profile for the agent. The profile has to be on the agent's ARN without a qualifier, which is where the constructs put it; `diagnose_call.py` shows where it is.
+
+After a hand-off, two other errors point at security profiles. "Could not obtain an authorization token for the AI agent" means the agent that was handed the conversation has no profile on the ARN of the version the hand-off names. "Tool is not allowed" means the profiles of the agent that handed over do not allow that tool. See [Hand-offs between experiences](#hand-offs-between-experiences).
 
 ## Tests
 
@@ -560,7 +638,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests synthesize the constructs in several configurations (each voice provider, experiences in and out of the pattern's stack, an existing instance) and the whole sample app, and run the Lambda handlers and the scripts against stand-ins for the AWS clients. Nothing is deployed and Docker is not needed.
+The tests synthesize the constructs in several configurations (each voice provider, experiences in and out of the pattern's stack, an existing instance, experiences that hand callers to others) and the whole sample app, and run the Lambda handlers and the scripts against stand-ins for the AWS clients. Nothing is deployed and Docker is not needed.
 
 ## Cleanup
 
@@ -568,6 +646,7 @@ The tests synthesize the constructs in several configurations (each voice provid
 
 - If a stack delete gets stuck on a Security Profile "in use" error, the AI agent hasn't finished tearing down its version-qualified associations yet — retry the delete after a minute, or delete the affected AI agent directly via `aws qconnect delete-ai-agent`.
 - The shared stack cannot be destroyed while an experience stack still exists.
+- An experience stack cannot be destroyed while the stack of an experience that hands callers to it still exists. In the sample, destroy `FrontDoorStack` first.
 
 ## License
 

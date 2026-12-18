@@ -61,6 +61,18 @@ DEFAULT_QUEUE_FLOW = "Default customer queue"
 # same agent could search the knowledge base with the profile in one place
 # and not with it in the other).
 ENTITY_ERROR = "Target entity not found"
+# What a tool call fails with after one agent handed the conversation to
+# another, and what was missing each time it was seen in an account.
+HANDOFF_ERRORS = {
+    "could not obtain an authorization token for the AI agent": (
+        "the agent that was handed the conversation has no security profile on the ARN of the version the "
+        "hand-off names (…/<agent ID>:<version number>). A profile on the agent itself is not looked at then."
+    ),
+    "Tool is not allowed": (
+        "the security profiles of the agent that handed the conversation over do not allow the tool the other "
+        "agent called. They are checked as well as the profile of the agent that calls the tool."
+    ),
+}
 # The calls that wire an assistant and its knowledge bases to an instance.
 WIRING_EVENTS = ("CreateAssistant", "CreateKnowledgeBase", "CreateAssistantAssociation", "CreateIntegrationAssociation")
 # The calls that publish a version and attach or remove a security profile.
@@ -666,11 +678,16 @@ def check_trace(report, qconnect, assistant_id, contact):
         if not spans:
             report.line("no trace yet (it can take a few minutes after the call)")
 
+        # More than one agent: the conversation was handed over.
+        agents = {span.get("attributes", {}).get("aiAgentName") for span in spans} - {None}
+
         for span in spans:
             attributes = span.get("attributes", {})
             report.line(
                 f"{span.get('startTimestamp')}  {span.get('status', '?'):7}  {span.get('spanName')}"
                 f"  {attributes.get('operationName', '')}"
+                + (f"  [{attributes.get('aiAgentName', '?')}]" if len(agents) > 1 else "")
+                + (f"  hands the conversation to {attributes['targetAgentId']}" if attributes.get("targetAgentId") else "")
             )
 
             if span.get("status") not in (None, "OK"):
@@ -688,6 +705,13 @@ def check_trace(report, qconnect, assistant_id, contact):
                         f"'{attributes.get('aiAgentName', '?')}' when it called the tool. The profile has to be on the "
                         f"agent's ARN without a qualifier; see what Connect lists for the agent above."
                     )
+
+                for error, missing in HANDOFF_ERRORS.items():
+                    if error in (span.get("statusDescription") or ""):
+                        report.finding(
+                            f"\"{error}\", when '{attributes.get('aiAgentName', '?')}' called a tool: seen when {missing} "
+                            f"See what Connect lists for each agent and each of its versions above."
+                        )
 
             if attributes.get("returnReason"):
                 report.line(f"      the agent ended with: {attributes['returnReason']}")
