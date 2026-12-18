@@ -4,9 +4,12 @@ the agent use them.
 An agent goes by three ARNs, and Connect tells them apart:
 
 - ``…/<agent ID>:$LATEST`` is the agent as it was last saved. It is the ARN
-  CloudFormation gives, and the one a contact flow names.
-- ``…/<agent ID>:<number>`` is a published version. A call runs the latest
-  one, which is why every agent is published once it is created.
+  CloudFormation gives, and the one a contact flow names: a conversation runs
+  the agent, and its prompt, as they were last saved. A change that is
+  deployed reaches callers without anything being published again.
+- ``…/<agent ID>:<number>`` is a published version. Every agent is published
+  once, when it is created. The version number in an agent's trace is the
+  number of the latest published version, whatever has been saved since.
 - ``…/<agent ID>`` is the agent, whatever its version. It is where Connect
   looks for the agent's security profile when the agent calls a tool.
 """
@@ -125,8 +128,8 @@ def create_agent(
         kb_association: Optional[wisdom.CfnAssistantAssociation] = None,
         name_suffix: str = "",
 ) -> Tuple[wisdom.CfnAIAgent, wisdom.CfnAIAgentVersion]:
-    """Returns the agent and the version of it that is published, which is
-    what calls run.
+    """Returns the agent and the version of it that is published when it is
+    created. Calls run the agent as it was last saved.
 
     ``name_suffix`` is appended to the names of the prompt and of the agent,
     which have to be unique within the assistant."""

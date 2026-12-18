@@ -14,9 +14,9 @@ It looks at five things, and says what looks wrong at the end:
    one that works), the knowledge base its Retrieve tool points to,
    and the security profiles Connect lists for the agent under each of its
    ARNs: without a qualifier (where Connect looks when the agent calls a
-   tool), as last saved ($LATEST) and for each published version (a call
-   runs the latest one), with the CloudTrail record of versions published
-   and profiles attached;
+   tool), as last saved ($LATEST, which is what a call runs) and for each
+   published version, with the CloudTrail record of versions published and
+   profiles attached;
 4. the call: what the agent did step by step (its trace) and the errors,
    and every call AWS recorded in the seconds around a failed step
    (CloudTrail): which service was asked what, by which role, and what failed;
@@ -488,10 +488,12 @@ def unqualified(agent_arn):
 
 
 def check_agent_versions(report, connect, qconnect, instance_id, agent, entry):
-    """A call runs the latest published version of an agent. Which versions
-    are there, and does Connect list a security profile under the ARN of a
-    version or of the agent as last saved? One there is not found when the
-    agent calls a tool."""
+    """Which published versions are there, and does Connect list a security
+    profile under the ARN of a version or of the agent as last saved? One
+    there is not found when the agent calls a tool.
+
+    A call runs the agent as it was last saved; the version number in its
+    trace is the number of the latest published version."""
     base = unqualified(agent["aiAgentArn"])
     entry["profiles_elsewhere"] = {}
 
@@ -522,7 +524,7 @@ def check_agent_versions(report, connect, qconnect, instance_id, agent, entry):
         except ClientError as error:
             version["get_error"] = error.response["Error"].get("Message") or str(error)
 
-        report.line(f"  version {number}{' (calls run this one)' if latest else ''}: "
+        report.line(f"  version {number}{' (the number a trace shows)' if latest else ''}: "
                     f"{version.get('arn') or version.get('get_error')}")
 
         # The ARN a version goes by, as worked out here and as the service gives it.

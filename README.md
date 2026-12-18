@@ -500,13 +500,16 @@ A knowledge base cannot be changed in place: when CloudFormation updates it, it 
 
 ### Changing an experience that is deployed
 
-A call runs the published version of an agent, not the agent as it was last saved. Each experience stack publishes one version when it is created. A later change to its prompt or tools updates the agent, but callers keep reaching the version that was published first.
-
-Until the constructs publish a new version on every change, destroy and deploy the stack of the experience to make a change reach callers:
+Change the prompt of an experience, deploy its stack, and callers get the new prompt. Nothing has to be destroyed or published:
 
 ```bash
-cdk destroy ChargerDoctorStack && cdk deploy ChargerDoctorStack
+cdk deploy TechnicianVisitStack
+python scripts/try_agent.py --contact last --experience TechnicianVisit "Puedo el martes por la tarde"
 ```
+
+A contact flow names its agent as `…:$LATEST`, which is the agent and its prompt as they were last saved. A deployment saves them in place, and the next conversations use what was saved. Allow about a minute: Connect keeps what it read for some seconds, so a conversation started right after a change can still get the previous state. The same holds for the agent's own configuration, such as the instruction of a tool.
+
+Each experience stack also publishes one version of its prompt and of its agent, when it creates them. They are not published again. The version number in an agent's trace is the number of that published version, whatever has been saved since, so it does not tell which prompt a conversation ran with. The system prompt in the trace does, and `try_agent.py` writes it to its output file.
 
 ## Upgrading from the single-stack version
 

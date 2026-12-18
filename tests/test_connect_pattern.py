@@ -518,9 +518,10 @@ def test_the_security_profile_is_attached_to_the_agent_whatever_its_version(app,
 
 
 def test_the_contact_flow_names_the_agent_as_cloudformation_gives_it(app):
-    """The flow hands "…:$LATEST" to Connect, which then runs the latest
-    published version (seen in an account). Only the security profile goes on
-    the ARN without a qualifier."""
+    """The flow hands "…:$LATEST" to Connect, which then runs the agent and
+    its prompt as they were last saved (seen in an account: a prompt changed
+    by a deployment answered the next conversation, with nothing published
+    again). Only the security profile goes on the ARN without a qualifier."""
     stack, pattern = _pattern(app)
     _experience(stack, pattern)
     template = Template.from_stack(stack)
@@ -537,8 +538,9 @@ def test_the_contact_flow_names_the_agent_as_cloudformation_gives_it(app):
 
 
 def test_every_agent_is_published_once(app):
-    """A call runs the latest published version of an agent, not the agent
-    as it was last saved."""
+    """Once, when it is created, as the original constructs did. Calls run
+    the agent as it was last saved, so a later change needs no new version;
+    whether an agent can take calls with no version at all has not been tried."""
     stack, pattern = _pattern(app)
     _experience(stack, pattern)
     template = Template.from_stack(stack)
