@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from botocore.exceptions import ClientError
 
 from conftest import load_handler
 
@@ -327,7 +328,10 @@ def test_reboot_clears_the_fault_and_status_confirms_it(charger_tools):
     rebooted = _result(reboot.handler({"customer_address": "+34612345678", "confirmed": True}, None))
     status = _result(get_status.handler({"customer_address": "+34612345678"}, None))
 
-    assert rebooted["status"] == "REBOOTED"
+    # The restart tool says that it started, not how it ended: an answer that
+    # already said READY made the agent tell the customer so without reading
+    # the charger again (seen in a conversation with the deployed agent).
+    assert rebooted == {"status": "REBOOTED", "state": "RESTARTING"}
     assert (status["state"], status["error_code"]) == ("READY", "NONE")
 
 
@@ -343,3 +347,105 @@ def test_status_lookup_reports_a_failure_instead_of_raising(charger_tools):
     get_status, _, _ = charger_tools
 
     assert _result(get_status.handler({}, None))["status"] == "LOOKUP_ERROR"
+
+
+# --- Profile finder (custom resource) -------------------------------------------
+
+class FakeProfiles:
+    """Stand-in for the Connect client: the profiles and prompts a new instance has."""
+
+    def __init__(self, appears_on_attempt=1, allowed_on_attempt=1):
+        self.attempts = 0
+        self.appears_on_attempt = appears_on_attempt
+        self.allowed_on_attempt = allowed_on_attempt
+
+    def get_paginator(self, operation):
+        fake = self
+
+        class Paginator:
+            def paginate(self, InstanceId):
+                fake.attempts += 1
+
+                if fake.attempts < fake.allowed_on_attempt:
+                    raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not yet"}}, operation)
+
+                if fake.attempts < fake.appears_on_attempt:
+                    return [{"SecurityProfileSummaryList": [], "RoutingProfileSummaryList": [], "PromptSummaryList": []}]
+
+                return [
+                    {"SecurityProfileSummaryList": [{"Name": "Agent", "Arn": "arn:agent"}],
+                     "RoutingProfileSummaryList": [],
+                     "PromptSummaryList": []},
+                    {"SecurityProfileSummaryList": [{"Name": "Admin", "Arn": "arn:admin"}],
+                     "RoutingProfileSummaryList": [{"Name": "Basic Routing Profile", "Arn": "arn:basic"}],
+                     "PromptSummaryList": [{"Name": "Beep.wav", "Arn": "arn:beep"},
+                                           {"Name": "CustomerQueue.wav", "Arn": "arn:queue-music"}]},
+                ]
+
+        return Paginator()
+
+
+@pytest.fixture
+def profile_finder(monkeypatch):
+    module = load_handler("connect_pattern/assets/func_find_profile/index.py")
+    monkeypatch.setattr(module, "connect", FakeProfiles())
+    monkeypatch.setattr(module, "SECONDS_BETWEEN_ATTEMPTS", 0)
+
+    return module
+
+
+def _find(kind, name, request_type="Create"):
+    return {
+        "RequestType": request_type,
+        "PhysicalResourceId": "arn:previous",
+        "ResourceProperties": {"InstanceId": "instance-1", "Kind": kind, "Name": name},
+    }
+
+
+@pytest.mark.parametrize("kind, name, arn", [
+    ("SecurityProfile", "Admin", "arn:admin"),
+    ("RoutingProfile", "Basic Routing Profile", "arn:basic"),
+    ("Prompt", "CustomerQueue.wav", "arn:queue-music"),
+])
+def test_profile_finder_returns_the_arn_of_the_profile_with_that_name(profile_finder, kind, name, arn):
+    assert profile_finder.handler(_find(kind, name), None) == {"PhysicalResourceId": arn, "Data": {"Arn": arn}}
+
+
+def test_profile_finder_tries_again_when_the_profile_is_not_listed_yet(profile_finder, monkeypatch):
+    monkeypatch.setattr(profile_finder, "connect", FakeProfiles(appears_on_attempt=3))
+
+    assert profile_finder.handler(_find("SecurityProfile", "Admin"), None)["Data"] == {"Arn": "arn:admin"}
+    assert profile_finder.connect.attempts == 3
+
+
+def test_profile_finder_waits_for_a_permission_granted_in_the_same_deployment(profile_finder, monkeypatch):
+    monkeypatch.setattr(profile_finder, "connect", FakeProfiles(allowed_on_attempt=3))
+
+    assert profile_finder.handler(_find("Prompt", "CustomerQueue.wav"), None)["Data"] == {"Arn": "arn:queue-music"}
+    assert profile_finder.connect.attempts == 3
+
+
+def test_profile_finder_gives_up_when_it_is_never_allowed_to_list(profile_finder, monkeypatch):
+    monkeypatch.setattr(profile_finder, "connect", FakeProfiles(allowed_on_attempt=100))
+
+    with pytest.raises(ClientError, match="AccessDeniedException"):
+        profile_finder.handler(_find("Prompt", "CustomerQueue.wav"), None)
+
+    assert profile_finder.connect.attempts == profile_finder.ATTEMPTS
+
+
+def test_profile_finder_fails_the_deployment_when_there_is_no_such_profile(profile_finder):
+    with pytest.raises(RuntimeError, match="no SecurityProfile called 'Supervisor'"):
+        profile_finder.handler(_find("SecurityProfile", "Supervisor"), None)
+
+
+def test_profile_finder_says_which_names_exist_when_the_one_asked_for_does_not(profile_finder):
+    with pytest.raises(RuntimeError, match=r"no Prompt called 'Hold.wav'. It has: Beep.wav, CustomerQueue.wav\."):
+        profile_finder.handler(_find("Prompt", "Hold.wav"), None)
+
+
+def test_profile_finder_has_nothing_to_delete(profile_finder):
+    assert profile_finder.handler(_find("SecurityProfile", "Admin", "Delete"), None) == {
+        "PhysicalResourceId": "arn:previous",
+    }
+

@@ -104,9 +104,27 @@
           }
         ]
       },
-      "Escalate": {
+      "Set hold flow": {
         "position": {
           "x": 1156.8,
+          "y": 1176.8
+        },
+        "isFriendlyName": true,
+        "parameters": {
+          "EventHooks": {
+            "CustomerQueue": {
+              "displayName": "${ESCALATION_HOLD_FLOW_NAME}"
+            }
+          }
+        },
+        "contactFlow": {
+          "text": "${ESCALATION_HOLD_FLOW_NAME}",
+          "id": "${ESCALATION_HOLD_FLOW_ARN}"
+        }
+      },
+      "Escalate": {
+        "position": {
+          "x": 1440,
           "y": 1176.8
         },
         "isFriendlyName": true,
@@ -121,7 +139,7 @@
       },
       "Transfer to queue": {
         "position": {
-          "x": 1440,
+          "x": 1723.2,
           "y": 1176.8
         },
         "isFriendlyName": true
@@ -388,7 +406,7 @@
             }
           },
           {
-            "NextAction": "Escalate",
+            "NextAction": "Set hold flow",
             "Condition": {
               "Operator": "Equals",
               "Operands": [
@@ -401,6 +419,24 @@
           {
             "NextAction": "Play error message 2",
             "ErrorType": "NoMatchingCondition"
+          }
+        ]
+      }
+    },
+    {
+      "Parameters": {
+        "EventHooks": {
+          "CustomerQueue": "${ESCALATION_HOLD_FLOW_ARN}"
+        }
+      },
+      "Identifier": "Set hold flow",
+      "Type": "UpdateContactEventHooks",
+      "Transitions": {
+        "NextAction": "Escalate",
+        "Errors": [
+          {
+            "NextAction": "Escalate",
+            "ErrorType": "NoMatchingError"
           }
         ]
       }

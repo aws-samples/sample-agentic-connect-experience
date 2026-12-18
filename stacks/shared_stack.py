@@ -8,9 +8,7 @@ own that reads from this one.
 
 from aws_cdk import (
     CfnOutput,
-    CfnParameter,
     RemovalPolicy,
-    SecretValue,
     Stack,
     aws_s3 as s3,
     aws_s3_deployment as s3_deployment,
@@ -35,6 +33,9 @@ class SharedStack(Stack):
                 country_code_detection_fallback="+1",
                 instance=ConnectPatternProps.Instance(
                     alias=INSTANCE_ALIAS,
+                    # Aliases are unique across all AWS accounts: each
+                    # deployment gets its own, "<alias>-<8 characters>".
+                    unique_alias_suffix=True,
                 ),
                 phone_number=ConnectPatternProps.PhoneNumber(
                     country_code="ES",
@@ -42,9 +43,10 @@ class SharedStack(Stack):
                 escalation_queue=ConnectPatternProps.EscalationQueue(
                     time_zone=TIME_ZONE,
                 ),
+                # No password here: the stack asks for it when it is deployed
+                # (--parameters AgenticConnectStack:ConnectAdminPassword=...).
                 admin_user=ConnectPatternProps.AdminUser(
                     username="admin",
-                    password=self._admin_password(),
                 ),
                 lex_bot=ConnectPatternProps.LexBot(
                     name="AgenticConnectBot",
@@ -70,21 +72,10 @@ class SharedStack(Stack):
         # What you need after a deploy, printed by "cdk deploy".
         CfnOutput(self, "PhoneNumber", value=self.connect_pattern.phone_number.attr_address)
         CfnOutput(self, "OutboundCallerFunctionName", value=self.outbound_caller.function.function_name)
-        CfnOutput(self, "ConnectLoginUrl", value=f"https://{INSTANCE_ALIAS}.my.connect.aws")
-
-    def _admin_password(self) -> SecretValue:
-        parameter = CfnParameter(
-            self, "ConnectAdminPassword",
-            type="String",
-            no_echo=True,
-            allowed_pattern=r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)\S{8,64}$",
-            constraint_description=(
-                "Password must be 8-64 characters, without spaces, and contain at least "
-                "one uppercase letter, one lowercase letter, and one number."
-            ),
+        CfnOutput(
+            self, "ConnectLoginUrl",
+            value=f"https://{self.connect_pattern.instance.instance_alias}.my.connect.aws",
         )
-
-        return SecretValue.unsafe_plain_text(parameter.value_as_string)
 
     def _create_support_articles_bucket(self) -> s3.Bucket:
         bucket = s3.Bucket(

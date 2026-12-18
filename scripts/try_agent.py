@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Talk to an AI agent of the deployment and see what it does, without a phone call.
+
+    python scripts/try_agent.py --contact last "My charger does not connect to the internet"
+    python scripts/try_agent.py --contact last --experience ChargerDoctor "My charger shows an error" "Yes, restart it"
+    python scripts/try_agent.py --contact last --agent SelfServiceOrchestratorChat
+    python scripts/try_agent.py --contact last --forms latest,version,unqualified "..."
+
+It opens a session with the agent the way a contact flow does, sends each
+sentence the way the Lex bot sends what a caller says, prints what the agent
+answers, and then prints every tool the agent called with its result or its
+error (from the agent's trace). A turn takes a few seconds.
+
+Several sentences are one conversation: each is said once the agent has
+answered the one before, as a caller would. That is how to reach a tool the
+agent only uses after the caller agrees to something. What is left unsaid
+when the agent ends the conversation is listed.
+
+``--forms`` runs the same conversation under each way of naming the agent:
+
+- ``latest``: ``…/<agent ID>:$LATEST``, the ARN CloudFormation gives and the
+  one the contact flows use;
+- ``version``: ``…/<agent ID>:<number>``, the latest published version;
+- ``unqualified``: ``…/<agent ID>``.
+
+``--sessions`` runs it with the session set up in more than one way:
+
+- ``assistance``: the agent registered for agent assistance, which is what
+  the "Connect assistant" block of a contact flow does (the default);
+- ``self-service``: the agent registered for self-service;
+- ``plain``: no agent registered; it is only named when the message is sent.
+
+Each form and each kind of session is a conversation of its own, and a tool
+that changes something changes it every time.
+
+``--agent`` talks to any agent of the assistant by its name, including the
+ones AWS ships (``SelfServiceOrchestratorChat``…), which is a way to tell
+"my agent is set up wrong" from "nothing can use this knowledge base".
+
+``--contact`` puts a contact behind the session, as a call has one: the ID of
+a contact, or ``last`` for the last call. Without a contact an agent cannot
+run a tool at all ("ContactARN not found in session"); with a finished one it
+can be seen how far a tool call gets.
+
+It creates a session and messages in the assistant, and nothing else.
+"""
+
+import argparse
+import datetime
+import json
+import sys
+import time
+import uuid
+
+import boto3
+from botocore.exceptions import ClientError
+
+import diagnose_call as diagnosis
+
+DEFAULT_MESSAGE = "My charger does not connect to the internet"
+
+# How a session can be set up for an agent. "assistance" is what the contact
+# flow's "Connect assistant" block does when it creates the session (seen in
+# CloudTrail); the Lex bot then names the agent again with every message.
+SESSIONS = {
+    "assistance": "Connect.AgentAssistance",
+    "self-service": "Connect.SelfService",
+    "plain": None,
+}
+
+# How long the agent gets to finish its turn, and to write its trace.
+TURN_SECONDS = 90
+TRACE_ATTEMPTS = 8
+SECONDS_BETWEEN_ATTEMPTS = 3
+
+
+def agent_arns(qconnect, assistant_id, agent):
+    """The ARN of the agent in each of its forms."""
+    unqualified = diagnosis.unqualified(agent["aiAgentArn"])
+
+    versions = [
+        version["versionNumber"]
+        for version in diagnosis.pages(
+            qconnect, "list_ai_agent_versions", "aiAgentVersionSummaries",
+            assistantId=assistant_id, aiAgentId=agent["aiAgentId"],
+        )
+    ]
+
+    arns = {"latest": f"{unqualified}:$LATEST", "unqualified": unqualified}
+
+    if versions:
+        arns["version"] = f"{unqualified}:{max(versions)}"
+
+    return arns
+
+
+def find_agent(qconnect, assistant_id, experience, name=None):
+    """The agent of an experience of this deployment, or with ``name`` any
+    orchestration agent of the assistant, the ones AWS ships included."""
+    agents = [
+        agent
+        for origin in (("CUSTOMER", "SYSTEM") if name else ("CUSTOMER",))
+        for agent in diagnosis.pages(
+            qconnect, "list_ai_agents", "aiAgentSummaries", assistantId=assistant_id, origin=origin,
+        )
+        if agent.get("type") == "ORCHESTRATION"
+    ]
+
+    for agent in agents:
+        if agent["name"] == name or (not name and agent["name"].startswith(f"{experience}Agent")):
+            return agent
+
+    wanted = f"agent called '{name}'" if name else f"agent of an experience called '{experience}'"
+
+    sys.exit(f"No {wanted}. Agents here: {', '.join(sorted(agent['name'] for agent in agents)) or 'none'}.")
+
+
+def last_call(connect, instance_id, hours=24):
+    """The ID of the last voice contact of the instance."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    contacts = connect.search_contacts(
+        InstanceId=instance_id,
+        TimeRange={"Type": "INITIATION_TIMESTAMP", "StartTime": now - datetime.timedelta(hours=hours), "EndTime": now},
+        Sort={"FieldName": "INITIATION_TIMESTAMP", "Order": "DESCENDING"},
+        MaxResults=20,
+    )["Contacts"]
+
+    for contact in contacts:
+        if contact.get("Channel") == "VOICE":
+            return contact["Id"]
+
+    sys.exit(f"No call in the last {hours} hours to put behind the session. Give --contact the ID of one.")
+
+
+def say(qconnect, assistant_id, agent_arn, message, session_data, session_use_case=None, use_case=None, contact_arn=None):
+    """Open a session, send one message, and collect what comes back.
+    Returns the session ID and the replies."""
+    session = {"assistantId": assistant_id, "name": f"try-agent-{uuid.uuid4().hex[:12]}"}
+
+    if contact_arn:
+        session["contactArn"] = contact_arn
+
+    if session_use_case:
+        session["orchestratorConfigurationList"] = [{"aiAgentId": agent_arn, "orchestratorUseCase": session_use_case}]
+
+    session_id = qconnect.create_session(**session)["session"]["sessionId"]
+
+    # What the flow's Lambda function sets before the caller speaks.
+    qconnect.update_session_data(
+        assistantId=assistant_id,
+        sessionId=session_id,
+        namespace="Custom",
+        data=[{"key": key, "value": {"stringValue": value}} for key, value in session_data.items()],
+    )
+
+    return session_id, say_next(qconnect, assistant_id, session_id, agent_arn, message, use_case)
+
+
+def say_next(qconnect, assistant_id, session_id, agent_arn, message, use_case=None):
+    """Say one thing in a session that is open, as the Lex bot does with
+    everything a caller says, and collect what comes back."""
+    request = {
+        "assistantId": assistant_id,
+        "sessionId": session_id,
+        "type": "TEXT",
+        "message": {"value": {"text": {"value": message}}},
+        "aiAgentId": agent_arn,
+        "clientToken": str(uuid.uuid4()),
+    }
+
+    if use_case:
+        request["orchestratorUseCase"] = use_case
+
+    token = qconnect.send_message(**request).get("nextMessageToken")
+    replies, deadline = [], time.monotonic() + TURN_SECONDS
+
+    while token and time.monotonic() < deadline:
+        try:
+            reply = qconnect.get_next_message(assistantId=assistant_id, sessionId=session_id, nextMessageToken=token)
+        except ClientError as error:
+            # What had come back so far is still worth seeing, and so is the trace.
+            replies.append({"error": str(error)})
+            break
+
+        replies.append(reply)
+        token = reply.get("nextMessageToken")
+
+        # READY: the agent waits for the caller. CLOSED: it gave the call back to the flow.
+        if (reply.get("conversationState") or {}).get("status") in ("READY", "CLOSED"):
+            break
+
+    return replies
+
+
+def is_over(replies):
+    """Is there no point in saying more? Only an agent that waits for the
+    caller can be told more: not one that gave the call back to the flow, and
+    not one that did not answer."""
+    return not replies or (replies[-1].get("conversationState") or {}).get("status") != "READY"
+
+
+def tool_steps(qconnect, assistant_id, session_id, turns=1):
+    """Every tool the agent called in the session, from its trace, which is
+    written a few seconds after each turn: (tool, status, result or error)."""
+    spans = []
+
+    for attempt in range(TRACE_ATTEMPTS):
+        spans = list(diagnosis.pages(qconnect, "list_spans", "spans", assistantId=assistant_id, sessionId=session_id))
+
+        # The trace has one "invoke_agent" for every turn of the agent.
+        if sum(span.get("spanName") == "invoke_agent" for span in spans) >= turns:
+            break
+
+        if attempt < TRACE_ATTEMPTS - 1:
+            time.sleep(SECONDS_BETWEEN_ATTEMPTS)
+
+    steps = []
+
+    for span in sorted(spans, key=lambda span: span.get("startTimestamp") or diagnosis.EARLIEST):
+        if span.get("spanName") != "execute_tool":
+            continue
+
+        attributes = span.get("attributes", {})
+        values = lambda key: [value for message in attributes.get(key) or [] for value in message.get("values", [])]
+        tool = next((value["toolUse"].get("name") for value in values("inputMessages") if "toolUse" in value), "?")
+        result = next((value["toolResult"] for value in values("outputMessages") if "toolResult" in value), None)
+
+        steps.append((tool, span.get("status"), span.get("statusDescription") or diagnosis.short(result, 240)))
+
+    return steps, spans
+
+
+def print_turn(replies):
+    for reply in replies:
+        value = (reply.get("response") or {}).get("value") or {}
+
+        if "error" in reply:
+            print(f"   !! waiting for the agent failed: {reply['error']}")
+        elif "text" in value:
+            print(f"   agent: {value['text'].get('value', '')}")
+        elif "toolUseResult" in value:
+            tool = value["toolUseResult"]
+            print(f"   agent hands the call back with {tool.get('toolName')}: {diagnosis.short(tool.get('toolResult'), 200)}")
+
+    if replies and "error" not in replies[-1]:
+        state = replies[-1].get("conversationState") or {}
+        print(f"   (conversation {state.get('status', '?')}{', ' + state['reason'] if state.get('reason') else ''})")
+    elif not replies:
+        print("   (no reply)")
+
+
+def try_agent(arguments, session=None):
+    session = session or boto3.Session(region_name=arguments.region)
+    connect = session.client("connect")
+    qconnect = session.client("qconnect")
+
+    report = diagnosis.Report()
+    instance = diagnosis.find_instance(report, connect, arguments.instance)
+
+    assistants = list(diagnosis.pages(
+        connect, "list_integration_associations", "IntegrationAssociationSummaryList",
+        InstanceId=instance["Id"], IntegrationType="WISDOM_ASSISTANT",
+    ))
+
+    if not assistants:
+        sys.exit("The instance has no assistant.")
+
+    assistant_id = diagnosis.last_part(assistants[0]["IntegrationArn"])
+    agent = find_agent(qconnect, assistant_id, arguments.experience, arguments.agent)
+    arns = agent_arns(qconnect, assistant_id, agent)
+    session_data = {"language_name": arguments.language, "customer_address": arguments.caller}
+    results = {}
+    contact_arn = None
+
+    if arguments.contact:
+        contact_id = last_call(connect, instance["Id"]) if arguments.contact == "last" else arguments.contact
+        contact_arn = f"{instance['Arn']}/contact/{contact_id}"
+        print(f"\nContact behind the session: {contact_id}")
+
+    for form in arguments.forms.split(","):
+        for kind in arguments.sessions.split(","):
+            if form not in arns or kind not in SESSIONS:
+                print(f"\n== no '{form}' form or '{kind}' session (forms: {', '.join(arns)}; sessions: {', '.join(SESSIONS)})")
+                continue
+
+            run = f"{form}/{kind}"
+            first, *rest = arguments.messages
+            print(f"\n== {agent['name']}, named as …{arns[form][-44:]}, session: {kind}")
+            print(f"   you: {first}")
+
+            try:
+                session_id, replies = say(
+                    qconnect, assistant_id, arns[form], first, session_data,
+                    session_use_case=SESSIONS[kind], use_case=arguments.use_case, contact_arn=contact_arn,
+                )
+            except ClientError as error:
+                print(f"   !! the turn could not be run: {error}")
+                results[run] = {"error": str(error)}
+                continue
+
+            print_turn(replies)
+            said, unsaid, every_reply = [first], [], list(replies)
+
+            for message in rest:
+                if is_over(replies):
+                    unsaid.append(message)
+                    continue
+
+                print(f"   you: {message}")
+
+                try:
+                    replies = say_next(qconnect, assistant_id, session_id, arns[form], message, arguments.use_case)
+                except ClientError as error:
+                    print(f"   !! it could not be said: {error}")
+                    replies = [{"error": str(error)}]
+                    every_reply.extend(replies)
+                    continue
+
+                said.append(message)
+                print_turn(replies)
+                every_reply.extend(replies)
+
+            for message in unsaid:
+                print(f"   not said, the conversation was over: {message}")
+
+            steps, spans = tool_steps(qconnect, assistant_id, session_id, turns=len(said))
+            results[run] = {
+                "session": session_id, "said": said, "not_said": unsaid,
+                "replies": every_reply, "tools": steps, "spans": spans,
+            }
+
+            print("   tools the agent called:" if steps else "   the agent called no tool (or its trace is not there yet)")
+
+            for tool, status, detail in steps:
+                print(f"     {tool}: {status}  {detail}")
+
+    print("\n== In short")
+
+    for run, result in results.items():
+        tools = "; ".join(
+            f"{tool} {status}" + (f" ({detail})" if status != "OK" else "")
+            for tool, status, detail in result.get("tools", [])
+        ) or "no tool called"
+        print(f"   {run}: {'could not be run: ' + result['error'] if 'error' in result else tools}")
+
+    with open(arguments.output, "w", encoding="utf-8") as file:
+        json.dump(results, file, indent=2, default=str, ensure_ascii=False)
+
+    print(f"\nEverything that came back is in {arguments.output}")
+
+    return results
+
+
+def parse_arguments(argv=None):
+    parser = argparse.ArgumentParser(description="Talk to an AI agent and see what it does. No phone call.")
+    parser.add_argument("messages", nargs="*", default=[DEFAULT_MESSAGE], metavar="message",
+                        help="what the caller says; several sentences are said in turn, in one conversation")
+    parser.add_argument("--experience", default="CustomerSupport", help="the experience whose agent to talk to")
+    parser.add_argument("--agent", help="the exact name of any agent of the assistant, instead of --experience")
+    parser.add_argument("--forms", default="latest",
+                        help="ways of naming the agent, separated by commas: latest, version, unqualified")
+    parser.add_argument("--sessions", default="assistance",
+                        help="ways of setting the session up, separated by commas: assistance (the default, "
+                             "what a contact flow does), self-service, plain")
+    parser.add_argument("--contact", help="put a contact behind the session: the ID of a contact, or 'last' for the last call")
+    parser.add_argument("--use-case", help="orchestrator use case to send with the message (the Lex bot sends none)")
+    parser.add_argument("--language", default="Spanish", help="the language the agent is told the caller speaks")
+    parser.add_argument("--caller", default="+10000000000", help="the caller's number the agent is given")
+    parser.add_argument("--region", default="us-east-1")
+    parser.add_argument("--instance", default=diagnosis.DEFAULT_INSTANCE_ALIAS,
+                        help="alias of the Connect instance, or how it starts (default: %(default)s)")
+    parser.add_argument("--output", default="try_agent.json", help="file for everything that came back")
+
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    try_agent(parse_arguments())

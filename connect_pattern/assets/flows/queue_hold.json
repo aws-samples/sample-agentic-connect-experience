@@ -1,0 +1,51 @@
+{
+  "Version": "2019-10-30",
+  "StartAction": "Play hold music",
+  "Metadata": {
+    "entryPointPosition": {
+      "x": 40,
+      "y": 40
+    },
+    "ActionMetadata": {
+      "Play hold music": {
+        "position": {
+          "x": 200,
+          "y": 40
+        },
+        "isFriendlyName": true,
+        "audio": [
+          {
+            "type": "Prompt",
+            "prompt": {
+              "id": "${HOLD_PROMPT_ARN}",
+              "text": "${HOLD_PROMPT_NAME}"
+            }
+          }
+        ]
+      }
+    },
+    "Annotations": [],
+    "name": "${CONTACT_FLOW_NAME}",
+    "description": "",
+    "type": "customerQueue",
+    "status": "published",
+    "hash": {}
+  },
+  "Actions": [
+    {
+      "Parameters": {
+        "Messages": [
+          {
+            "PromptId": "${HOLD_PROMPT_ARN}"
+          }
+        ]
+      },
+      "Identifier": "Play hold music",
+      "Type": "MessageParticipantIteratively",
+      "Transitions": {
+        "Errors": [],
+        "Conditions": []
+      }
+    }
+  ]
+}

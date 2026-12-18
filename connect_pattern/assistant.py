@@ -107,6 +107,9 @@ def add_s3_knowledge_base(
         ),
     )
 
+    # Once deployed, nothing above can change: when CloudFormation updates a
+    # knowledge base it also tries to update the association below, which
+    # fails ("Update operation is not supported") and rolls the stack back.
     return wisdom.CfnAssistantAssociation(
         scope, "Association",
         assistant_id=assistant.attr_assistant_id,

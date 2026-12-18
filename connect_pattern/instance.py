@@ -1,22 +1,33 @@
 """The Connect instance and what hangs directly off it: the Customer Profiles
 domain, the phone number, the escalation queue with the routing profile that
-serves it, and the admin user."""
+serves it, the admin user, and the lookup of what every instance comes with
+(profiles, prompts)."""
 
 from dataclasses import dataclass
 from typing import Optional, Union
 
 from aws_cdk import (
+    CfnParameter,
     CfnResource,
+    CustomResource,
+    Duration,
+    Fn,
     RemovalPolicy,
+    Stack,
     aws_connect as connect,
     aws_customerprofiles as profiles,
     aws_iam as iam,
     aws_kms as kms,
+    aws_lambda as _lambda,
     custom_resources as cr,
 )
 from constructs import Construct, IConstruct
 
+from ._common import ASSETS_PATH, LAMBDA_RUNTIME
 from .props import ConnectPatternProps
+
+# Name of the stack parameter that asks for the admin user's password.
+ADMIN_PASSWORD_PARAMETER = "ConnectAdminPassword"
 
 # Profiles every Connect instance is created with.
 ADMIN_SECURITY_PROFILE = "Admin"
@@ -48,6 +59,15 @@ def instance_resources(instance: ConnectInstance) -> list:
     return [instance.attr_arn, f"{instance.attr_arn}/*"]
 
 
+def deployment_id(scope: Construct) -> str:
+    """Eight characters that are different in every deployment and stay the
+    same for the life of one: the start of the unique part of the stack ID
+    (``arn:aws:cloudformation:<region>:<account>:stack/<name>/<unique part>``)."""
+    unique_part = Fn.select(2, Fn.split("/", Stack.of(scope).stack_id))
+
+    return Fn.select(0, Fn.split("-", unique_part))
+
+
 def create_instance(scope: Construct, props: ConnectPatternProps.Instance) -> ConnectInstance:
     if props.arn is not None:
         return ImportedInstance(
@@ -56,10 +76,12 @@ def create_instance(scope: Construct, props: ConnectPatternProps.Instance) -> Co
             instance_alias=props.alias,
         )
 
+    alias = f"{props.alias}-{deployment_id(scope)}" if props.unique_alias_suffix else props.alias
+
     return connect.CfnInstance(
         scope, "ConnectInstance",
         identity_management_type="CONNECT_MANAGED",
-        instance_alias=props.alias,
+        instance_alias=alias,
         attributes=props.attributes,
     )
 
@@ -172,77 +194,123 @@ def create_escalation_routing_profile(
     )
 
 
-def _find_by_name(
+def create_instance_finder(scope: Construct, instance: ConnectInstance) -> cr.Provider:
+    """Provider of the custom resource that finds, by name, something every
+    instance is created with: a security profile, a routing profile or a
+    prompt. They have no fixed ARN and CloudFormation cannot look them up, so
+    a function lists them and picks the one asked for."""
+    function = _lambda.Function(
+        scope, "ProfileFinderFn",
+        runtime=LAMBDA_RUNTIME,
+        architecture=_lambda.Architecture.ARM_64,
+        handler="index.handler",
+        code=_lambda.Code.from_asset(str(ASSETS_PATH / "func_find_profile")),
+        timeout=Duration.minutes(1),
+    )
+
+    function.add_to_role_policy(
+        iam.PolicyStatement(
+            actions=[
+                "connect:ListSecurityProfiles",
+                "connect:ListRoutingProfiles",
+                "connect:ListPrompts",
+            ],
+            resources=instance_resources(instance),
+        )
+    )
+
+    return cr.Provider(scope, "ProfileFinder", on_event_handler=function)
+
+
+def find_in_instance(
         scope: Construct,
         construct_id: str,
         instance: ConnectInstance,
-        action: str,
+        finder: cr.Provider,
+        kind: str,
         name: str,
-        output_path: str,
+        resource_type: str = "Custom::ConnectProfile",
 ) -> str:
-    """ARN of a built-in profile of the instance. CloudFormation cannot look a
-    profile up by name, so one SDK call does it at deploy time."""
-    lookup = cr.AwsCustomResource(
+    """ARN of what the instance has of that kind ("SecurityProfile",
+    "RoutingProfile" or "Prompt") under that name."""
+    lookup = CustomResource(
         scope, construct_id,
-        # Also runs on create.
-        on_update=cr.AwsSdkCall(
-            service="Connect",
-            action=action,
-            parameters={
-                "InstanceId": instance.attr_id,
-                "SearchCriteria": {
-                    "StringCondition": {"FieldName": "name", "Value": name, "ComparisonType": "EXACT"},
-                },
-            },
-            physical_resource_id=cr.PhysicalResourceId.of(f"{action}-{name}"),
-            output_paths=[output_path],
-        ),
-        policy=cr.AwsCustomResourcePolicy.from_statements([
-            iam.PolicyStatement(
-                actions=[f"connect:{action[0].upper()}{action[1:]}"],
-                resources=instance_resources(instance),
-            ),
-        ]),
+        service_token=finder.service_token,
+        resource_type=resource_type,
+        properties={
+            "InstanceId": instance.attr_id,
+            "Kind": kind,
+            "Name": name,
+        },
     )
 
     depend_on_instance(instance, lookup)
 
-    return lookup.get_response_field(output_path)
+    # The function that lists, with its permissions, before anything is looked
+    # up: also when a deployment adds a lookup and a permission together.
+    lookup.node.add_dependency(finder.on_event_handler)
+
+    return lookup.get_att_string("Arn")
+
+
+def _ask_for_admin_password(scope: Construct) -> str:
+    """Add a parameter to the stack, so the password is given at deploy time
+    and is never written in the code or shown in the template."""
+    parameter = CfnParameter(
+        scope, "AdminPassword",
+        type="String",
+        no_echo=True,
+        description="Password of the Connect admin user.",
+        # What Connect itself requires of a password.
+        allowed_pattern=r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)\S{8,64}$",
+        constraint_description=(
+            "Password must be 8-64 characters, without spaces, and contain at least "
+            "one uppercase letter, one lowercase letter, and one number."
+        ),
+    )
+
+    # A fixed name, instead of one derived from the construct's path, so the
+    # deploy command is the same for everyone.
+    parameter.override_logical_id(ADMIN_PASSWORD_PARAMETER)
+
+    return parameter.value_as_string
 
 
 def create_admin_user(
         scope: Construct,
         instance: ConnectInstance,
         props: ConnectPatternProps.AdminUser,
+        finder: cr.Provider,
         routing_profile: Optional[connect.CfnRoutingProfile] = None,
 ) -> connect.CfnUser:
     """Create a user with the built-in Admin security profile.
 
     With ``routing_profile`` the user also takes the contacts of that profile's
     queues; otherwise the user gets the instance's basic routing profile.
+    Without a password in ``props``, the stack asks for one when it is deployed.
     """
-    security_profile_arn = _find_by_name(
-        scope, "AdminSecurityProfile", instance,
-        action="searchSecurityProfiles",
+    password = props.password.unsafe_unwrap() if props.password else _ask_for_admin_password(scope)
+
+    security_profile_arn = find_in_instance(
+        scope, "AdminSecurityProfile", instance, finder,
+        kind="SecurityProfile",
         name=ADMIN_SECURITY_PROFILE,
-        output_path="SecurityProfiles.0.Arn",
     )
 
     if routing_profile:
         routing_profile_arn = routing_profile.attr_routing_profile_arn
     else:
-        routing_profile_arn = _find_by_name(
-            scope, "BasicRoutingProfile", instance,
-            action="searchRoutingProfiles",
+        routing_profile_arn = find_in_instance(
+            scope, "BasicRoutingProfile", instance, finder,
+            kind="RoutingProfile",
             name=BASIC_ROUTING_PROFILE,
-            output_path="RoutingProfiles.0.RoutingProfileArn",
         )
 
     return connect.CfnUser(
         scope, "AdminUser",
         instance_arn=instance.attr_arn,
         username=props.username,
-        password=props.password.unsafe_unwrap(),
+        password=password,
         identity_info=connect.CfnUser.UserIdentityInfoProperty(first_name="Admin", last_name="User"),
         phone_config=connect.CfnUser.UserPhoneConfigProperty(phone_type="SOFT_PHONE", auto_accept=True),
         routing_profile_arn=routing_profile_arn,

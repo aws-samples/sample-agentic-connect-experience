@@ -111,10 +111,17 @@ class ConnectPatternProps:
     @dataclass
     class Instance:
         """The Connect instance. Set ``arn`` to deploy into an existing instance
-        (``alias`` must then be that instance's alias)."""
+        (``alias`` must then be that instance's alias).
+
+        An alias has to be unique across all AWS accounts, because it is part
+        of the instance's web address. ``unique_alias_suffix`` appends eight
+        characters taken from the ID of the stack, so that every deployment
+        gets an alias of its own: ``my-alias-0a1b2c3d``.
+        """
 
         alias: str
         arn: Optional[str] = None
+        unique_alias_suffix: bool = False
         default_domain_expiration_days: int = 365
         domain_rule_based_matching: profiles.CfnDomain.RuleBasedMatchingProperty = field(
             default_factory=_default_rule_based_matching
@@ -123,12 +130,28 @@ class ConnectPatternProps:
             default_factory=_default_instance_attributes
         )
 
+        def __post_init__(self):
+            if self.unique_alias_suffix and self.arn is not None:
+                raise ValueError("unique_alias_suffix cannot be used with an existing instance (arn).")
+
+            # An alias holds at most 62 characters; the suffix takes 9 of them.
+            if self.unique_alias_suffix and len(self.alias) > 53:
+                raise ValueError("With unique_alias_suffix the alias can have at most 53 characters.")
+
     @dataclass
     class EscalationQueue:
-        """The queue the ``ESCALATE`` tool hands contacts to."""
+        """The queue the ``ESCALATE`` tool hands contacts to.
+
+        ``hold_prompt`` is the audio a caller hears while waiting for a person:
+        the name of a prompt of the instance. The default is the music the
+        queue flow of a new instance plays. The wait has no spoken message, so
+        it suits callers of any language; the agent says the transfer is
+        coming, in the caller's language, before it escalates.
+        """
 
         time_zone: str
         name: str = "Escalation queue"
+        hold_prompt: str = "Music_Pop_ThisAndThatIsLife_Inst.wav"
         config: List[connect.CfnHoursOfOperation.HoursOfOperationConfigProperty] = field(
             default_factory=_default_hours_of_operation
         )
@@ -155,20 +178,23 @@ class ConnectPatternProps:
     @dataclass
     class LexBot:
         """The Lex V2 bot that carries the voice loop, one locale per language
-        (``en_US``, ``es_ES``…).
-
-        ``create_service_linked_role`` creates the account-wide
-        ``AWSServiceRoleForLexV2Bots_AmazonConnect_<account>`` role. Only one
-        can exist per account: set it on the first deploy in an account only.
-        """
+        (``en_US``, ``es_ES``…)."""
 
         name: str
         locales: List[str] = field(default_factory=list)
-        create_service_linked_role: bool = False
 
     @dataclass
     class AdminUser:
-        password: SecretValue
+        """A user with the Admin security profile.
+
+        Leave ``password`` out to be asked for it at deploy time: the pattern
+        then adds a ``NoEcho`` parameter called ``ConnectAdminPassword`` to the
+        stack (``cdk deploy --parameters <stack>:ConnectAdminPassword=...``).
+        Pass a ``SecretValue`` to take the password from somewhere else, such
+        as a secret of yours.
+        """
+
+        password: Optional[SecretValue] = None
         username: str = "admin"
 
     @dataclass

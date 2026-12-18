@@ -71,6 +71,50 @@ def _speech_recognition_settings(
     )
 
 
+def _create_bot_role(scope: Construct, assistant: wisdom.CfnAssistant) -> iam.Role:
+    """The role the bot runs with.
+
+    A role of its own, rather than the account-wide service-linked role that
+    bots created in the Connect admin website share. That shared role only
+    reaches an assistant after "Enable Lex Bot Management" is ticked by hand in
+    the Connect console; without it every call fails with "Your Lex bot role
+    doesn't have permission to access the Q In Connect Session".
+
+    The permissions are the ones the Lex guide lists for a bot that uses
+    ``AMAZON.QInConnectIntent`` with a role of its own.
+    """
+    stack = Stack.of(scope)
+
+    role = iam.Role(
+        scope, "LexBotRole",
+        assumed_by=iam.ServicePrincipal("lexv2.amazonaws.com"),
+        description="Lets the Lex bot of the contact center talk to its AI agents assistant.",
+    )
+
+    role.add_to_policy(iam.PolicyStatement(
+        sid="QInConnectAssistantPolicy",
+        actions=["wisdom:CreateSession", "wisdom:GetAssistant"],
+        resources=[assistant.attr_assistant_arn, f"{assistant.attr_assistant_arn}/*"],
+    ))
+
+    role.add_to_policy(iam.PolicyStatement(
+        sid="QInConnectSessionsPolicy",
+        actions=["wisdom:SendMessage", "wisdom:GetNextMessage"],
+        resources=[
+            f"arn:{stack.partition}:wisdom:*:{stack.account}:session/{assistant.attr_assistant_id}/*",
+        ],
+    ))
+
+    # Speech synthesis cannot be limited to a resource.
+    role.add_to_policy(iam.PolicyStatement(
+        sid="SynthesizeSpeech",
+        actions=["polly:SynthesizeSpeech"],
+        resources=["*"],
+    ))
+
+    return role
+
+
 def create_lex_bot(
         scope: Construct,
         instance: ConnectInstance,
@@ -80,12 +124,11 @@ def create_lex_bot(
         deepgram_secret: Optional[secretsmanager.ISecret] = None,
 ) -> lex.CfnBotAlias:
     voice = voice or VoiceProfile()
-    account = Stack.of(scope).account
-    service_role_name = f"AWSServiceRoleForLexV2Bots_AmazonConnect_{account}"
+    role = _create_bot_role(scope, assistant)
 
     bot = lex.CfnBot(
         scope, "LexBot",
-        role_arn=f"arn:aws:iam::{account}:role/aws-service-role/lexv2.amazonaws.com/{service_role_name}",
+        role_arn=role.role_arn,
         name=props.name,
         data_privacy={"ChildDirected": False},
         idle_session_ttl_in_seconds=300,
@@ -116,29 +159,27 @@ def create_lex_bot(
         ],
     )
 
-    if props.create_service_linked_role:
-        service_linked_role = iam.CfnServiceLinkedRole(
-            scope, "LexV2ConnectSlr",
-            aws_service_name="lexv2.amazonaws.com",
-            custom_suffix=f"AmazonConnect_{account}",
-            description="Allows Lex V2 bots to be invoked by Amazon Connect.",
-        )
-
-        bot.node.add_dependency(service_linked_role)
+    # The role and its policy must exist before Lex tries to use them.
+    bot.node.add_dependency(role)
 
     # Build every locale of DRAFT and wait until all of them are built.
-    locales_built = _build_locales(scope, bot, assistant, props, voice)
+    locales_built = _build_locales(scope, bot, assistant, props, voice, role)
 
-    # Now it is safe to snapshot DRAFT into a version. A version never changes,
-    # so a change of speech recognition has to produce a new one: the
-    # description carries it, and CloudFormation replaces the version with it.
+    # Now it is safe to snapshot DRAFT into a version. A version never changes:
+    # it keeps the role and the speech recognition it was created with, and
+    # the alias that answers calls points at a version. So a change of either
+    # has to produce a new version. The description names both: when it
+    # changes, CloudFormation updates this resource, which publishes a new
+    # version from DRAFT, and the alias below follows it.
+    made_with = [f"Role: {role.role_name}"]
+
+    if voice.speech_recognition_fingerprint:
+        made_with.append(f"Speech recognition: {voice.speech_recognition_fingerprint}")
+
     bot_version = lex.CfnBotVersion(
         scope, "LexBotVersion",
         bot_id=bot.attr_id,
-        description=(
-            f"Speech recognition: {voice.speech_recognition_fingerprint}"
-            if voice.speech_recognition_fingerprint else None
-        ),
+        description="; ".join(made_with),
         bot_version_locale_specification=[
             lex.CfnBotVersion.BotVersionLocaleSpecificationProperty(
                 locale_id=locale,
@@ -188,6 +229,7 @@ def _build_locales(
         assistant: wisdom.CfnAssistant,
         props: ConnectPatternProps.LexBot,
         voice: VoiceProfile,
+        role: iam.IRole,
 ) -> CustomResource:
     def build_function(construct_id: str, handler: str, timeout: Duration, actions: list) -> _lambda.Function:
         function = _lambda.Function(
@@ -243,6 +285,7 @@ def _build_locales(
             "Locales": props.locales,
             "ConfigHash": config_hash,
             "AssistantArn": assistant.attr_assistant_arn,
+            "RoleArn": role.role_arn,
         },
     )
     locales_built.node.add_dependency(bot)

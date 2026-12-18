@@ -91,15 +91,19 @@ def register_lambda_tool(
         audience_updater: cr.Provider,
         tool: ConnectPatternProps.McpTool,
         name_prefix: str = "",
+        name_suffix: str = "",
 ) -> RegisteredMcpTool:
-    """``name_prefix`` keeps the gateway and application names apart when two
-    agents use functions with the same construct ID."""
+    """The gateway and its application are called
+    ``<name_prefix><function's construct ID><name_suffix>``. Both names have to
+    be unique in the account: the prefix keeps two agents apart, the suffix
+    two deployments."""
     name = f"{name_prefix}{tool.function.node.id}"
+    unique_name = f"{name}{name_suffix}"
     target_name = tool.function.function_name
 
     gateway = agentcore.Gateway(
         scope, f"{name}Gateway",
-        gateway_name=name,
+        gateway_name=unique_name,
         authorizer_configuration=agentcore.GatewayAuthorizer.using_custom_jwt(
             discovery_url=f"https://{instance.instance_alias}.my.connect.aws/.well-known/openid-configuration",
             allowed_audience=["placeholder"],
@@ -126,7 +130,7 @@ def register_lambda_tool(
 
     mcp_app = appintegrations.CfnApplication(
         scope, f"{name}McpApp",
-        name=name,
+        name=unique_name,
         namespace=gateway.gateway_id,
         application_source_config=appintegrations.CfnApplication.ApplicationSourceConfigProperty(
             external_url_config=appintegrations.CfnApplication.ExternalUrlConfigProperty(

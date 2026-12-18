@@ -30,6 +30,7 @@ The intent is that consumers describe what they want in a few lines and get a wo
 - [Prerequisites](#prerequisites)
 - [Deploy](#deploy)
 - [Upgrading from the single-stack version](#upgrading-from-the-single-stack-version)
+- [Troubleshooting](#troubleshooting)
 - [Tests](#tests)
 - [Cleanup](#cleanup)
 - [License](#license)
@@ -40,12 +41,12 @@ Provisioning a modern Connect experience today means stitching together a dozen 
 
 `ConnectPattern`, once per contact center:
 
-- Provisions the Connect instance, Customer Profiles domain (with rule-based matching), an inbound phone number, and an escalation queue with the routing profile that serves it.
+- Provisions the Connect instance, Customer Profiles domain (with rule-based matching), an inbound phone number, and an escalation queue with the routing profile that serves it and the flow callers wait in. That flow plays audio and says nothing: the queue flow every instance comes with speaks English, whatever language the call was in.
 - Creates the Q in Connect (Wisdom) assistant and associates it with the instance.
-- Sets up a Lex V2 bot with the `AMAZON.QInConnectIntent` for every configured locale, and manages the build/version/alias lifecycle correctly (so aliases only serve fully-built locales).
+- Sets up a Lex V2 bot with the `AMAZON.QInConnectIntent` for every configured locale, and manages the build/version/alias lifecycle correctly (so aliases only serve fully-built locales). The bot runs with an IAM role of its own that is allowed to reach the assistant, so no account-wide service-linked role is needed.
 - Injects two operational Lambdas that every contact flow uses: a session-data updater (populates the Q in Connect `$.Custom.*` variables the orchestration prompts reference) and a country-code extractor (used to look up the caller's `LangConfig` row and drive dynamic language routing).
 - Provisions a Secrets Manager secret for the API key of each third-party voice provider in use (Deepgram, ElevenLabs), with the KMS and resource policy grants required by both Lex and Connect. With Amazon voices there is none.
-- Optionally creates a Connect admin user with a password sourced from a `SecretValue`. The user gets the routing profile of the escalation queue, so the contacts the AI agents escalate reach a person.
+- Optionally creates a Connect admin user, whose password is asked for at deploy time (or sourced from a `SecretValue` you pass). The user gets the routing profile of the escalation queue, so the contacts the AI agents escalate reach a person.
 
 `Experience`, once per thing callers can do:
 
@@ -88,7 +89,7 @@ flowchart TD
     ToolFn -.-> Data[("DynamoDB /<br/>your data")]
 
     Agent -->|COMPLETE tool| End([Disconnect])
-    Agent -->|ESCALATE tool| Escalate[[Escalation Queue<br/>→ human agent]]
+    Agent -->|ESCALATE tool| Escalate[[Escalation Queue<br/>hold music → human agent]]
 ```
 
 The interaction loop between `Get customer input`, the Q in Connect assistant, and the orchestration agent runs once per customer utterance and keeps looping until the agent invokes one of the two `RETURN_TO_CONTROL` tools (`COMPLETE` or `ESCALATE`) that hand control back to the contact flow.
@@ -204,7 +205,9 @@ Each `Experience` has one orchestration AI agent with its own prompt and its own
 - An AppIntegrations `MCP_SERVER` application wrapping the gateway URL, tagged `AmazonConnectEnabled=true`.
 - A Connect `APPLICATION` integration association linking the application to the Connect instance.
 
-The agent then gets a Connect Security Profile with `Wisdom.View` for the built-in retrieve tool and one namespace-scoped `MCP` application permission per registered MCP tool, and a `Connect.associateSecurityProfiles` custom resource call binds the profile to the AI agent's ARN.
+The agent then gets a Connect Security Profile with `Wisdom.View` for the built-in retrieve tool and one namespace-scoped `MCP` application permission per registered MCP tool, and a `Connect.associateSecurityProfiles` custom resource call binds the profile to the AI agent.
+
+The profile is bound to the agent's ARN without a qualifier (`…:ai-agent/<assistant ID>/<agent ID>`). That is where Connect looks for it when the agent calls a tool. The ARN CloudFormation gives for an agent ends in `:$LATEST`, and a profile bound to that one, or to a published version, is not found: every tool call then fails with "Target entity not found".
 
 The sample app demonstrates the three combinations:
 
@@ -242,7 +245,7 @@ Putting every experience in the same stack as the pattern works just as well for
 │   ├── voice.py                        VoiceProfile: provider, speech recognition, turn-taking, secrets
 │   ├── prompts.py                      Building blocks for voice agent prompts
 │   ├── props.py                        ConnectPatternProps dataclasses
-│   ├── instance.py                     Instance, Customer Profiles domain, phone number, queue, routing profile, admin user
+│   ├── instance.py                     Instance, Customer Profiles domain, phone number, queue, routing profile, admin user, lookups
 │   ├── assistant.py                    Assistant, and how a bucket becomes a knowledge base
 │   ├── lex_bot.py                      Lex V2 bot, locale build, version and alias
 │   ├── data_tables.py                  Language tables (one row per country code)
@@ -250,11 +253,13 @@ Putting every experience in the same stack as the pattern works just as well for
 │   ├── agents.py                       AI prompts, orchestration agents, security profiles
 │   ├── contact_flows.py                Contact flow templates and their placeholders
 │   ├── functions.py                    Lambdas every flow invokes
-│   └── assets/                         Lambdas and flow template shipped with the constructs
+│   └── assets/                         Lambdas and flow templates shipped with the constructs
 │       ├── flows/agentic_voice.json    The agentic voice flow, with placeholders
+│       ├── flows/queue_hold.json       What an escalated caller hears while waiting for a person
 │       ├── func_extract_country_code/
 │       ├── func_update_session_data/
 │       ├── func_start_outbound_call/
+│       ├── func_find_profile/          Finds by name what an instance is created with (profiles, prompts)
 │       ├── func_gateway_audience_updater/
 │       └── lex_bot_build/
 ├── stacks/                             The sample app
@@ -267,6 +272,9 @@ Putting every experience in the same stack as the pattern works just as well for
 │   ├── customer_support/               prompt.yaml, languages.json, docs/ (24 KB articles)
 │   ├── technician_visit/               prompt.yaml, languages.json, tool_schema.json, tool/
 │   └── charger_doctor/                 role.txt, instructions.txt, languages.json, tool schemas, tools/
+├── scripts/
+│   ├── diagnose_call.py                Why did the agent fail on a call? (read-only)
+│   └── try_agent.py                    Talk to an agent and see which tools it calls, without a phone
 └── tests/                              Synth tests and Lambda handler tests (pytest)
 ```
 
@@ -305,6 +313,10 @@ aws lambda invoke --function-name <OutboundCallerFunctionName> \
     --payload '{"customer_phone": "+34600000000", "experience": "ChargerDoctor"}' /dev/stdout
 ```
 
+That is the AWS CLI v2 form. With v1, leave out the `--cli-binary-format` line.
+
+Connect only calls the countries an instance is allowed to call, and the list a new instance starts with depends on its Region: the United States, Canada, Mexico, Puerto Rico and the United Kingdom for an instance in a US Region, for example. Claiming a phone number of a country does not add that country to the list. When the function answers with an error that names `DestinationNotAllowedException`, ask AWS Support to allow the country; [Countries you can call by default](https://docs.aws.amazon.com/connect/latest/adminguide/country-code-allow-list.html) has the lists and a link to the request form. Until then, `scripts/try_agent.py` talks to the agent of any experience without a call (see [Troubleshooting](#troubleshooting)).
+
 ## Configuration
 
 ### `ConnectPattern`
@@ -313,14 +325,16 @@ aws lambda invoke --function-name <OutboundCallerFunctionName> \
 
 | Field | Required | Purpose                                                                                                     |
 |---|---|-------------------------------------------------------------------------------------------------------------|
-| `instance` | yes | Instance alias, optional pre-existing ARN, Customer Profiles rule-based matching config, Connect attributes |
-| `lex_bot` | yes | Name, locales, optional SLR creation for `lexv2.amazonaws.com`                                              |
+| `instance` | yes | Instance alias, optional pre-existing ARN, Customer Profiles rule-based matching config, Connect attributes. `unique_alias_suffix=True` appends 8 characters of the stack ID to the alias |
+| `lex_bot` | yes | Name and locales of the Lex V2 bot                                                                          |
 | `country_code_detection_fallback` | yes | E.164 code used when the caller's country has no language row. An experience can set its own                |
 | `voice_provider` | no (`amazon` default) | `amazon`, `deepgram` or `elevenlabs`                                                                        |
 | `voice` | no | A `VoiceProfile`: provider, speech recognition, turn-taking, API key. Replaces `voice_provider`             |
 | `phone_number` | no | Country code and phone type to claim                                                                        |
-| `escalation_queue` | no | Time zone plus hours-of-operation config                                                                    |
-| `admin_user` | no | Username and `SecretValue` password                                                                         |
+| `escalation_queue` | no | Time zone plus hours-of-operation config. `hold_prompt` names the audio callers wait with (a prompt of the instance; default `Music_Pop_ThisAndThatIsLife_Inst.wav`, the music the queue flow of a new instance plays) |
+| `admin_user` | no | Username, and optionally a `SecretValue` password. Without one, the stack gets a `NoEcho` parameter, `ConnectAdminPassword`, and asks for the password at deploy time |
+
+An instance alias has to be unique across all AWS accounts, because it is part of the instance's web address. With `unique_alias_suffix=True` every deployment gets its own (`my-alias-0a1b2c3d`), which is what the sample does. The suffix comes from the ID of the stack, so it stays the same when the stack is updated and changes when the stack is destroyed and deployed again.
 
 Optional fields that are omitted create nothing. The agentic voice flow transfers to the escalation queue, so `escalation_queue` is needed unless every experience brings its own flow template.
 
@@ -358,7 +372,7 @@ orders = Experience(
 | `prompt` | yes | The agent's orchestration prompt (YAML), written by hand or with `voice_agent_prompt` |
 | `languages` | yes | One row per country code, with the columns the flow reads: language, voices, welcome prompt, error message. `DEFAULT_LANG_DEFINITION` is a single English row to start from |
 | `time_zone` | yes | Time zone of the language table |
-| `name` | no | Name of the experience and of its flow. The agent is `<name>Agent`, the language table `<name>DataTable`. Defaults to the construct ID; unique within the pattern |
+| `name` | no | Name of the experience and of its flow. The agent is `<name>Agent-<suffix>`, the language table `<name>DataTable`. Defaults to the construct ID; unique within the pattern |
 | `model_id` | no | Model that runs the agent |
 | `tools` | no | Lambda functions the agent can call as MCP tools |
 | `knowledge_base` | no | A `KnowledgeBase` the agent can search |
@@ -369,6 +383,10 @@ orders = Experience(
 | `session_data` | no | `{{$.Custom.<name>}}` prompt variables and the flow values they take |
 
 It exposes `agent`, `data_table` and `contact_flow`.
+
+The agent, its prompt, its security profile and its tool gateways have names that must be unique in the assistant, the instance or the account. Their names end in 8 characters taken from the ID of the experience's stack, which are new with every deployment. That is what lets you destroy an experience and deploy it again, including after a failed deployment that left something behind under the old name. The contact flow keeps the plain name, since that is what the outbound caller looks for.
+
+An experience cannot be renamed once it is deployed: the name of a tool gateway cannot be changed, so the update fails. Destroy the experience's stack and deploy it again under the new name.
 
 `voice_agent_prompt` writes the sections every voice agent needs (tool list, session variables, how to wrap what is spoken, an acknowledgment before each tool call, which language to speak), so you only state the agent's role and its instructions. Pass `follow_caller_language=[...]` with the languages of a multilingual voice to make the agent follow the caller when they switch language.
 
@@ -422,12 +440,12 @@ Deploying the sample app materializes roughly the following (some via native L1 
 `AgenticConnectStack` (shared):
 
 - 1 Connect instance, 1 Customer Profiles domain (rule-based matching enabled) and its integration with the instance, 1 claimed phone number
-- 1 escalation queue with hours of operation, 1 routing profile that serves it, 1 admin user with that routing profile
+- 1 escalation queue with hours of operation, 1 routing profile that serves it, 1 customer queue flow that plays the hold audio, 1 admin user with that routing profile
 - 1 Lex V2 bot with 2 locales (`en_US`, `es_ES`), 1 bot version, 1 alias
 - 1 Wisdom assistant and its integration association with the instance
 - 1 knowledge base with S3 data integration and assistant association, and its S3 bucket (with 24 uploaded documents)
 - With a third-party voice provider: 1 Secrets Manager secret for its API key and 1 KMS key (none with Amazon voices, the sample's default)
-- Operational Lambdas: session-data updater, country-code extractor, gateway-audience updater, Lex-build waiter (on_event + is_complete), outbound caller
+- Operational Lambdas: session-data updater, country-code extractor, gateway-audience updater, Lex-build waiter (on_event + is_complete), profile finder (looks up the built-in Admin security profile for the admin user and the hold audio), outbound caller
 
 Each experience stack:
 
@@ -444,7 +462,6 @@ Each experience stack:
 - Python 3.10 or later for the CDK app (the Lambda functions run on Python 3.14)
 - AWS CDK v2 (v2.244.0 or later)
 - An AWS account with Connect enabled in `us-east-1` and Bedrock model access to `us.anthropic.claude-haiku-4-5-20251001-v1:0` (or whichever model ID you configure on the agents)
-- The `AWSServiceRoleForLexV2Bots_AmazonConnect_<account>` service-linked role. Set `lex_bot.create_service_linked_role=True` on the first deploy in an account to have the pattern create it, then set it back to `False` for subsequent deploys or stacks (the role is account-scoped and only one can exist).
 - The `AWSServiceRoleForAmazonConnect_*` and `AWSServiceRoleForAmazonQConnect` service-linked roles, which Connect creates on demand.
 
 ## Deploy
@@ -453,9 +470,6 @@ Each experience stack:
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-
-# On first deploy, if the LexV2Bots SLR doesn't already exist in the account,
-# temporarily flip lex_bot.create_service_linked_role=True in stacks/shared_stack.py.
 
 # Everything: the shared stack and every experience
 cdk deploy --all \
@@ -474,11 +488,25 @@ aws secretsmanager put-secret-value \
     --secret-string '{"apiToken": "your-api-key-here"}'
 ```
 
-Finally, enable Lex Bot Management in the Connect console: open your instance → **Flows** → under *Lex bots configuration*, tick **Enable Lex Bot Management in Amazon Connect** → **Save**.
+There is nothing to switch on in the Connect console afterwards. Earlier versions needed **Enable Lex Bot Management in Amazon Connect** to be ticked; the bot now has a role of its own.
 
-`cdk deploy` prints three outputs of the shared stack: `PhoneNumber` (the claimed number), `OutboundCallerFunctionName`, and `ConnectLoginUrl` (where the admin user signs in).
+`cdk deploy` prints three outputs of the shared stack: `PhoneNumber` (the claimed number), `OutboundCallerFunctionName`, and `ConnectLoginUrl` (where the admin user signs in; it contains the instance alias with its unique suffix).
 
-Then dial the claimed number to hit the customer support flow, or invoke the outbound caller with a `{"customer_phone": "+...", "experience": "TechnicianVisit"}` payload to be called by another experience. To take an escalated call, sign in as the admin user, open the Contact Control Panel and set yourself to Available.
+Then dial the claimed number to hit the customer support flow, or invoke the outbound caller with a `{"customer_phone": "+...", "experience": "TechnicianVisit"}` payload to be called by another experience. To take an escalated call, open the Contact Control Panel at `<ConnectLoginUrl>/ccp-v2/`, sign in as the admin user, let the browser use the microphone, and change the status at the top of the panel from Offline to Available. The admin user accepts calls automatically, so an escalated call connects by itself once the caller has been transferred.
+
+### Changing what is deployed
+
+A knowledge base cannot be changed in place: when CloudFormation updates it, it also tries to update the assistant association, which fails with "Update operation is not supported" and rolls the stack back. To change a knowledge base (its name, its bucket, its tags), destroy and deploy the stack it is in.
+
+### Changing an experience that is deployed
+
+A call runs the published version of an agent, not the agent as it was last saved. Each experience stack publishes one version when it is created. A later change to its prompt or tools updates the agent, but callers keep reaching the version that was published first.
+
+Until the constructs publish a new version on every change, destroy and deploy the stack of the experience to make a change reach callers:
+
+```bash
+cdk destroy ChargerDoctorStack && cdk deploy ChargerDoctorStack
+```
 
 ## Upgrading from the single-stack version
 
@@ -498,6 +526,30 @@ Deploying this version over an existing `AgenticConnectStack` is not supported. 
 
 Destroying the stack releases the phone number, so the new deployment claims a different one.
 
+## Troubleshooting
+
+When the agent says something went wrong, or a call does not go the way it should, ask the deployment what happened:
+
+```bash
+python scripts/diagnose_call.py                     # the last call
+python scripts/diagnose_call.py --contact-id <id>   # a given call
+```
+
+The script only reads. It checks the knowledge bases (status, documents, a search with your own credentials), every AI agent (tools, the knowledge base its `Retrieve` tool points to, the security profiles Connect lists for the agent under each of its ARNs), and then the call itself: what the agent did step by step, with the error of any step that failed, and which contact flows and blocks ran. It ends with a list of what looks wrong.
+
+Everything it read is written to `diagnosis.json`, which holds the conversation and the caller's phone number. The file is in `.gitignore`.
+
+To try an agent without picking up the phone, talk to it from the terminal:
+
+```bash
+python scripts/try_agent.py --contact last "My charger does not connect to the internet"
+python scripts/try_agent.py --contact last --experience ChargerDoctor "My charger shows an error" "Yes, restart it"
+```
+
+It opens a session with the agent the way a contact flow does, sends each sentence the way the Lex bot sends what a caller says, and prints the agent's answers and every tool it called, with the result or the error of each. Several sentences are one conversation: each is said once the agent has answered the one before, which is how to reach a tool the agent only uses after the caller agrees. An agent can only run a tool in a session that has a contact, so `--contact last` puts the last call of the past 24 hours behind the session, and `--contact <id>` any other one. A call that has ended will do. The script creates a session and messages in the assistant, and nothing else.
+
+A tool call that fails with "Target entity not found" means Connect found no security profile for the agent. The profile has to be on the agent's ARN without a qualifier, which is where the constructs put it; `diagnose_call.py` shows where it is.
+
 ## Tests
 
 ```bash
@@ -505,13 +557,12 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests synthesize the constructs in several configurations (each voice provider, experiences in and out of the pattern's stack, an existing instance) and the whole sample app, and run the Lambda handlers against stand-ins for the AWS clients. Nothing is deployed and Docker is not needed.
+The tests synthesize the constructs in several configurations (each voice provider, experiences in and out of the pattern's stack, an existing instance) and the whole sample app, and run the Lambda handlers and the scripts against stand-ins for the AWS clients. Nothing is deployed and Docker is not needed.
 
 ## Cleanup
 
 `cdk destroy --all` tears down all resources, experience stacks first. `cdk destroy ChargerDoctorStack` removes one experience and leaves the rest running. A few things to be aware of:
 
-- The Lex V2 SLR is not destroyed (it's account-scoped and shared).
 - If a stack delete gets stuck on a Security Profile "in use" error, the AI agent hasn't finished tearing down its version-qualified associations yet — retry the delete after a minute, or delete the affected AI agent directly via `aws qconnect delete-ai-agent`.
 - The shared stack cannot be destroyed while an experience stack still exists.
 

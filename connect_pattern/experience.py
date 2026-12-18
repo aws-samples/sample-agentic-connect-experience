@@ -36,7 +36,7 @@ from .contact_flows import (
     render_flow_template,
 )
 from .data_tables import create_language_table
-from .instance import instance_resources
+from .instance import deployment_id
 from .knowledge_base import KnowledgeBase
 from .mcp_tools import register_lambda_tool
 from .props import ConnectPatternProps
@@ -72,8 +72,10 @@ class Experience(Construct):
             message. Every row needs the same columns.
         :param time_zone: time zone of the language table (``"Europe/Madrid"``).
         :param name: name of the experience and of its contact flow. The agent
-            is ``<name>Agent`` and the language table ``<name>DataTable``.
-            Defaults to the construct ID. Unique within the pattern.
+            is ``<name>Agent-<suffix>`` and the language table
+            ``<name>DataTable``; the suffix is 8 characters that are new with
+            every deployment of the stack. Defaults to the construct ID.
+            Unique within the pattern.
         :param model_id: model that runs the agent. Defaults to the default of
             ``ConnectPatternProps.Prompt``.
         :param tools: Lambda functions the agent can call as MCP tools.
@@ -113,12 +115,20 @@ class Experience(Construct):
 
         pattern.register_experience(self)
 
+        # The agent, its prompt, its security profile and its tool gateways
+        # have names that must be unique in the assistant, the instance or the
+        # account. A suffix that is new with every deployment of the stack lets
+        # an experience be destroyed and deployed again, also when a failed
+        # deployment left something behind under the old name.
+        name_suffix = f"-{deployment_id(self)}"
+
         self.data_table = create_language_table(self, pattern.instance, language_table)
 
         mcp_tools = [
             register_lambda_tool(
                 self, pattern.instance, pattern.gateway_audience_updater, tool,
                 name_prefix=self.name,
+                name_suffix=name_suffix,
             )
             for tool in tools
         ]
@@ -128,7 +138,7 @@ class Experience(Construct):
         if model_id:
             prompt_props["model_id"] = model_id
 
-        self.agent = create_agent(
+        self.agent, self.agent_version = create_agent(
             self, pattern.instance, pattern.assistant, pattern.assistant_association,
             ConnectPatternProps.Agent(
                 name=f"{self.name}Agent",
@@ -136,9 +146,14 @@ class Experience(Construct):
             ),
             mcp_tools,
             knowledge_base.association if knowledge_base else None,
+            name_suffix=name_suffix,
         )
 
-        create_agent_security_profile(self, pattern.instance, self.agent, mcp_tools)
+        create_agent_security_profile(
+            self, pattern.instance, self.agent, mcp_tools,
+            name=f"{self.name}Agent",
+            name_suffix=name_suffix,
+        )
 
         self.contact_flow = self._create_contact_flow(
             template=flow_template,
@@ -173,6 +188,8 @@ class Experience(Construct):
           finds the country code
         - ``${ESCALATION_QUEUE_ARN}`` and ``${ESCALATION_QUEUE_NAME}``: the escalation
           queue (the pattern must have one)
+        - ``${ESCALATION_HOLD_FLOW_ARN}`` and ``${ESCALATION_HOLD_FLOW_NAME}``: the
+          flow a caller waits in after an escalation
         - ``"${SESSION_DATA_ATTRS}"``: the session data
         - ``"${COUNTRY_CODE_ATTRS}"``: the country codes that have a language
           row, and the fallback
@@ -218,6 +235,8 @@ class Experience(Construct):
         if pattern.escalation_queue:
             values["ESCALATION_QUEUE_ARN"] = pattern.escalation_queue.attr_queue_arn
             values["ESCALATION_QUEUE_NAME"] = pattern.escalation_queue.name
+            values["ESCALATION_HOLD_FLOW_ARN"] = pattern.escalation_hold_flow.attr_contact_flow_arn
+            values["ESCALATION_HOLD_FLOW_NAME"] = pattern.escalation_hold_flow.name
 
         if template is None:
             template = AGENTIC_VOICE_FLOW_PATH.read_text()
@@ -263,6 +282,8 @@ class Experience(Construct):
                     "InstanceId": self.pattern.instance.attr_arn,
                 },
                 physical_resource_id=physical_id,
+                # Nothing to undo when the number was never associated.
+                ignore_error_codes_matching="InvalidParameterException|InvalidRequestException|ResourceNotFoundException",
             ),
             policy=cr.AwsCustomResourcePolicy.from_statements([
                 iam.PolicyStatement(
@@ -270,10 +291,9 @@ class Experience(Construct):
                         "connect:AssociatePhoneNumberContactFlow",
                         "connect:DisassociatePhoneNumberContactFlow",
                     ],
-                    resources=[
-                        phone_number.attr_phone_number_arn,
-                        *instance_resources(self.pattern.instance),
-                    ],
+                    # Not narrowed to the number and the flow: that form has
+                    # not been through a deployment, and this one has.
+                    resources=["*"],
                 )
             ]),
         )

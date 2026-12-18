@@ -4,8 +4,9 @@ It creates the Connect instance and the resources there is one of: the
 Customer Profiles domain, the phone number, the escalation queue, the admin
 user, the AI agents assistant, the Lex bot that carries the voice loop, the
 voice provider secrets, and the two Lambda functions every flow invokes. With
-an escalation queue comes the routing profile that serves it, which the admin
-user gets, so that someone can take the contacts the AI agents escalate.
+an escalation queue come the routing profile that serves it, which the admin
+user gets, so that someone can take the contacts the AI agents escalate, and
+the flow a caller waits in until that person answers.
 
 What callers can actually do is added with ``Experience`` constructs, in the
 same stack or in stacks of their own. An experience only reads from the
@@ -23,6 +24,7 @@ from aws_cdk import (
 from constructs import Construct
 
 from .assistant import create_assistant
+from .contact_flows import create_queue_hold_flow
 from .functions import create_country_code_extractor, create_session_data_updater
 from .instance import (
     claim_phone_number,
@@ -31,6 +33,8 @@ from .instance import (
     create_escalation_queue,
     create_escalation_routing_profile,
     create_instance,
+    create_instance_finder,
+    find_in_instance,
 )
 from .lex_bot import create_lex_bot
 from .mcp_tools import create_gateway_audience_updater
@@ -87,9 +91,16 @@ class ConnectPattern(Construct):
         self.phone_number: Optional[connect.CfnPhoneNumber] = None
         self.escalation_queue: Optional[connect.CfnQueue] = None
         self.escalation_routing_profile: Optional[connect.CfnRoutingProfile] = None
+        self.escalation_hold_flow: Optional[connect.CfnContactFlow] = None
 
         if props.phone_number:
             self.phone_number = claim_phone_number(self, self.instance, props.phone_number)
+
+        # Looks up what the instance is created with: profiles and prompts.
+        finder = None
+
+        if props.escalation_queue or props.admin_user:
+            finder = create_instance_finder(self, self.instance)
 
         if props.escalation_queue:
             self.escalation_queue = create_escalation_queue(self, self.instance, props.escalation_queue)
@@ -99,9 +110,24 @@ class ConnectPattern(Construct):
                 self, self.instance, self.escalation_queue,
             )
 
+            # What an escalated caller hears until a person answers: audio
+            # only. The queue flow of the instance would speak to them in
+            # English, whatever language the call was in.
+            self.escalation_hold_flow = create_queue_hold_flow(
+                self, self.instance,
+                name=f"{props.escalation_queue.name} hold",
+                prompt_arn=find_in_instance(
+                    self, "EscalationHoldPrompt", self.instance, finder,
+                    kind="Prompt",
+                    name=props.escalation_queue.hold_prompt,
+                    resource_type="Custom::ConnectPrompt",
+                ),
+                prompt_name=props.escalation_queue.hold_prompt,
+            )
+
         if props.admin_user:
             create_admin_user(
-                self, self.instance, props.admin_user,
+                self, self.instance, props.admin_user, finder,
                 routing_profile=self.escalation_routing_profile,
             )
 

@@ -1,6 +1,11 @@
 """MCP tool REBOOT_CHARGER: restarts the customer's charger remotely.
 
 The reboot is simulated: it clears the error and sets the charger to READY.
+
+The tool answers that the restart has started, not how it ended. What the
+charger reports afterwards is for GET_CHARGER_STATUS to say, so that the
+agent reads it before telling the customer the charger is ready. An answer
+that already said READY made the agent skip that check.
 """
 
 from common import find_charger, now, table, tool_input, tool_result
@@ -31,6 +36,6 @@ def handler(event, context):
             ExpressionAttributeValues={":ready": "READY", ":now": now()},
         )
 
-        return tool_result({"status": "REBOOTED", "state": "READY", "available_in_seconds": 90})
+        return tool_result({"status": "REBOOTED", "state": "RESTARTING"})
     except Exception as e:
         return tool_result({"status": "REBOOT_ERROR", "reason": str(e)})

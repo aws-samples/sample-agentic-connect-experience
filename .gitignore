@@ -10,3 +10,8 @@ cdk.out
 
 .DS_Store
 .idea*
+
+# What scripts/diagnose_call.py writes: a call transcript and the caller's number
+diagnosis*.json
+# What scripts/try_agent.py writes: a conversation with an agent
+try_agent*.json
