@@ -50,6 +50,17 @@ Strict rules for the content inside <message> tags:
 Acknowledgment before a tool call: when you are about to call a tool, first emit one short <message> that tells the customer you are checking (e.g. "One moment while I check that."), then call the tool, then answer in a second <message> once the tool returns. Each <message> must be independently well-formed and end with terminal punctuation. Never leave the customer in silence while a tool runs.
 </message_format>"""
 
+# Added to the message format of an agent whose prompt does not open a spoken
+# message for it: such an agent can act without a word.
+_SILENCE = (
+    "Exception to the acknowledgment before a tool call: when one of your instructions tells you to use a tool "
+    "without saying anything, emit no <message> at all in that reply."
+)
+
+# What the prompt ends with by default: the opening of a spoken message, which
+# the model continues.
+_MESSAGE_PREFILL = "  - role: assistant\n    content: <message>\n"
+
 _FIXED_LANGUAGE = """\
 <output_language>
 CRITICAL LANGUAGE RULE — this overrides all other formatting considerations:
@@ -110,6 +121,7 @@ def voice_agent_prompt(
         session_variables: Sequence[str] = DEFAULT_SESSION_VARIABLES,
         follow_caller_language: Optional[Sequence[str]] = None,
         knowledge_base_language: Optional[str] = None,
+        message_prefill: bool = True,
 ) -> str:
     """Write the orchestration prompt of a voice agent.
 
@@ -123,6 +135,19 @@ def voice_agent_prompt(
 
     ``knowledge_base_language`` is the language the knowledge base articles
     are written in, for agents that have the ``Retrieve`` tool.
+
+    By default the prompt ends with the opening of a spoken message, which
+    the model continues. That is how the prompt templates of Connect end: it
+    reinforces the format, and it makes every reply of the agent start with
+    something said. Pass ``message_prefill=False`` to leave it out:
+
+    - for an agent that must sometimes act without a word. An agent that
+      takes a conversation back from another agent is the case: the goodbye
+      has been said, and whatever it adds is a second one. Its instructions
+      then say when to stay silent;
+    - for a model that does not take a prompt that ends that way (see "Remove
+      the assistant message prefill for specific models" in the Connect
+      administrator guide).
     """
     knowledge_base_rule = (
         _KNOWLEDGE_BASE_RULE.format(language=knowledge_base_language) + "\n"
@@ -148,7 +173,9 @@ def voice_agent_prompt(
         "<instructions>\n"
         + (instructions.strip() if isinstance(instructions, str) else _numbered(instructions))
         + "\n</instructions>",
-        _MESSAGE_FORMAT,
+        _MESSAGE_FORMAT if message_prefill else _MESSAGE_FORMAT.replace(
+            "\n</message_format>", f"\n\n{_SILENCE}\n</message_format>",
+        ),
         language,
     ]
 
@@ -160,6 +187,5 @@ def voice_agent_prompt(
         + "\n"
         + "messages:\n"
         + '  - "{{$.conversationHistory}}"\n'
-        + "  - role: assistant\n"
-        + "    content: <message>\n"
+        + (_MESSAGE_PREFILL if message_prefill else "")
     )

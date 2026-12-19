@@ -1345,6 +1345,33 @@ def test_voice_agent_prompt_has_the_shape_connect_expects():
     assert prompt["messages"] == ["{{$.conversationHistory}}", {"role": "assistant", "content": "<message>"}]
 
 
+def test_voice_agent_prompt_can_leave_the_agent_free_to_say_nothing():
+    """A prompt that ends with an opened message makes every reply start with
+    something said. An agent that took a conversation back from another one
+    then said a second goodbye, whatever its instructions (heard on a call).
+    Ending the prompt with the conversation is a form Connect documents."""
+    yaml = pytest.importorskip("yaml")
+    arguments = dict(role="You pass callers on.", instructions=["Pass the caller on."])
+
+    silent = yaml.safe_load(voice_agent_prompt(**arguments, message_prefill=False))
+    spoken = yaml.safe_load(voice_agent_prompt(**arguments))
+
+    assert silent["messages"] == ["{{$.conversationHistory}}"]
+    assert spoken["messages"] == ["{{$.conversationHistory}}", {"role": "assistant", "content": "<message>"}]
+
+    # It still wraps what it says in <message> tags, and is told that it may say nothing.
+    exception = "Exception to the acknowledgment before a tool call"
+
+    assert "All spoken responses MUST be wrapped in <message> tags." in silent["system"]
+    assert exception in silent["system"] and exception not in spoken["system"]
+    assert silent["system"].index(exception) < silent["system"].index("</message_format>")
+
+    # Nothing else is different.
+    added = [line for line in silent["system"].splitlines() if line not in spoken["system"].splitlines()]
+
+    assert len(added) == 1 and added[0].startswith(exception)
+
+
 def test_voice_agent_prompt_takes_instructions_as_a_ready_text():
     prompt = voice_agent_prompt(role="You take orders.", instructions="1. Ask.\n2. Confirm.\n")
 
@@ -1492,6 +1519,32 @@ def test_sample_front_door_hands_callers_to_the_other_three_experiences(sample):
     _count(front_door, Wisdom__AIAgentVersion=4)
     # The others' profiles on their version (3), and lent to its agent and to its version (6).
     assert len(_bindings(front_door)) == 9
+
+
+def test_sample_front_door_is_the_one_agent_that_can_say_nothing(sample):
+    """It ends the call when another agent gives the conversation back, after
+    that agent's goodbye. The agents that talk to the caller start every
+    reply with something said."""
+    yaml = pytest.importorskip("yaml")
+    _, templates = sample
+    ends_with = {}
+
+    for stack in ("CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack", "FrontDoorStack"):
+        _, prompt = _only(templates[stack], "AWS::Wisdom::AIPrompt")
+        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+        ends_with[stack] = yaml.safe_load(text)["messages"][-1]
+
+    opened_message = {"role": "assistant", "content": "<message>"}
+
+    assert ends_with == {
+        "CustomerSupportStack": opened_message, "TechnicianVisitStack": opened_message,
+        "ChargerDoctorStack": opened_message, "FrontDoorStack": "{{$.conversationHistory}}",
+    }
+
+    _, prompt = _only(templates["FrontDoorStack"], "AWS::Wisdom::AIPrompt")
+    instructions = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+
+    assert instructions.count("say NOTHING: emit no <message> at all in that reply") == 2
 
 
 def test_sample_shared_stack_prints_what_is_needed_after_a_deploy(sample):

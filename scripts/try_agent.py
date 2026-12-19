@@ -19,7 +19,8 @@ when the agent ends the conversation is listed.
 
 An agent can hand the conversation to another agent, which answers from then
 on and gives it back when it is done. The agents that answered are then
-listed in order, and every tool is shown with the agent that called it.
+listed in order, every tool is shown with the agent that called it, and
+every line that was said with the agent that said it.
 
 ``--forms`` runs the same conversation under each way of naming the agent:
 
@@ -247,6 +248,55 @@ def who_answered(spans):
     return agents
 
 
+# A line reaches the caller a moment after the model call it came out of has ended.
+SAID_WITHIN = datetime.timedelta(seconds=2)
+
+
+def lines_said(replies, spans):
+    """What was said in the conversation, in order: (agent, text).
+
+    A reply does not say which agent it is from; the trace does. Each call of
+    the model lists what came out of it, and a line is from the call that
+    lists it and was running when the line was said. The call of an agent
+    that hands the conversation over runs for the whole turn and also lists
+    what the other agent said in it, so of two calls the one that started
+    last counts.
+    """
+    calls = []      # (started, ended, agent, what it said), in the order they started
+
+    for span in spans:
+        attributes = span.get("attributes", {})
+
+        if span.get("spanName") == "inference" and attributes.get("aiAgentName"):
+            calls.append((span.get("startTimestamp"), span.get("endTimestamp"), attributes["aiAgentName"], {
+                value["text"].get("value")
+                for message in attributes.get("outputMessages") or [] for value in message.get("values", []) if "text" in value
+            }))
+
+    def running(started, ended, moment):
+        try:
+            return started <= moment <= ended + SAID_WITHIN
+        except TypeError:       # a time is missing
+            return False
+
+    lines = []
+
+    for reply in replies:
+        response = reply.get("response") or {}
+        text = ((response.get("value") or {}).get("text") or {}).get("value")
+
+        # "..." closes a turn; nobody says it.
+        if not text or not text.strip(". "):
+            continue
+
+        listed = [call for call in calls if text in call[3]]
+        then = [call for call in listed if running(call[0], call[1], response.get("timestamp"))]
+
+        lines.append(((then or listed or [(None, None, "?")])[-1][2], text))
+
+    return lines
+
+
 def tool_steps(spans):
     """Every tool that was called in the session: (tool, status, result or
     error, the agent that called it)."""
@@ -363,16 +413,20 @@ def try_agent(arguments, session=None):
                 print(f"   not said, the conversation was over: {message}")
 
             spans = read_trace(qconnect, assistant_id, session_id, turns=len(said))
-            steps, agents = tool_steps(spans), who_answered(spans)
+            steps, agents, lines = tool_steps(spans), who_answered(spans), lines_said(every_reply, spans)
             results[run] = {
                 "session": session_id, "said": said, "not_said": unsaid,
-                "replies": every_reply, "answered_by": agents, "tools": steps, "spans": spans,
+                "replies": every_reply, "answered_by": agents, "said_by": lines, "tools": steps, "spans": spans,
             }
 
             handed_over = len(agents) > 1
 
             if handed_over:
                 print(f"   who answered: {', then '.join(agents)}")
+                print("   who said what:")
+
+                for agent, text in lines:
+                    print(f"     {agent}: {text}")
 
             if not steps:
                 print("   no tool was called (or the trace is not there yet)")

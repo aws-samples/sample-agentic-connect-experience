@@ -28,11 +28,11 @@ from test_diagnose_call import (
 SESSION_ARN = f"arn:aws:wisdom:us-east-1:111122223333:session/{ASSISTANT_ID}/{SESSION_ID}"
 
 
-def _reply(text=None, tool=None, status="PROCESSING", token="next"):
+def _reply(text=None, tool=None, status="PROCESSING", token="next", said_at=NOW):
     value = {"text": {"value": text}} if text else {"toolUseResult": {"toolUseId": "use-1", "toolName": tool, "toolResult": {}}}
     reply = {
         "type": "TEXT" if text else "TOOL_USE_RESULT",
-        "response": {"value": value, "messageId": "message-1", "participant": "BOT", "timestamp": NOW},
+        "response": {"value": value, "messageId": "message-1", "participant": "BOT", "timestamp": said_at},
         "requestMessageId": "request-1",
         "conversationState": {"status": status},
     }
@@ -440,6 +440,24 @@ def _turn(agent, number, started, parent=None):
     return span
 
 
+def _model_call(agent, number, started, ended, *said):
+    """A call of the model in an agent's turn, with what came out of it. As in
+    an account, the messages have IDs of their own there: not the ones the
+    replies have."""
+    return {
+        "spanId": f"model-{number}", "parentSpanId": f"turn-{number}", "assistantId": ASSISTANT_ID, "sessionId": SESSION_ID,
+        "spanName": "inference", "spanType": "CLIENT", "startTimestamp": started, "endTimestamp": ended,
+        "status": "OK", "requestId": "request-1",
+        "attributes": {
+            "operationName": "inference", "aiAgentName": agent,
+            "outputMessages": [
+                {"messageId": f"model-{number}-{index}", "participant": "BOT", "timestamp": started, "values": [{"text": {"value": text}}]}
+                for index, text in enumerate(said)
+            ],
+        },
+    }
+
+
 def _handed_over(started):
     return {
         "spanId": "handoff-1", "parentSpanId": "turn-1", "assistantId": ASSISTANT_ID, "sessionId": SESSION_ID,
@@ -475,6 +493,20 @@ def _handed_over_conversation():
     ]
 
 
+def _what_the_model_said():
+    """The model calls of that conversation. As in an account, the call of
+    the agent that hands over lasts for the whole turn and lists what the
+    other agent said in it as well."""
+    at = lambda seconds: NOW + datetime.timedelta(seconds=seconds)
+
+    return [
+        _model_call(FRONT, 1, at(0), at(5), "I will pass you to a colleague.", "Your pizza is ordered. Anything else?"),
+        _model_call(ORDERS, 2, at(2), at(4), "Your pizza is ordered. Anything else?"),
+        _model_call(ORDERS, 3, at(10), at(11), "Goodbye."),
+        _model_call(FRONT, 4, at(12), at(13), "Goodbye."),
+    ]
+
+
 def test_a_conversation_that_is_handed_over_shows_who_answered_and_who_called_each_tool(script, tmp_path, capsys):
     replies = [
         _reply("I will pass you to a colleague."), _reply("Your pizza is ordered. Anything else?", status="READY", token=None),
@@ -495,6 +527,40 @@ def test_a_conversation_that_is_handed_over_shows_who_answered_and_who_called_ea
     assert f"latest/assistance: {FRONT} → {ORDERS} → {FRONT}: PlaceOrder OK; Complete OK; Complete OK" in printed
 
 
+def test_every_line_of_a_handed_over_conversation_is_shown_with_the_agent_that_said_it(script, tmp_path, capsys):
+    """Which is how a second goodbye is seen: after the other agent has said
+    goodbye and given the conversation back, the first one speaks again."""
+    at = lambda seconds: NOW + datetime.timedelta(seconds=seconds)
+    replies = [
+        _reply("I will pass you to a colleague.", said_at=at(1)),
+        _reply("Your pizza is ordered. Anything else?", said_at=at(3.5)), _reply("...", status="READY", token=None, said_at=at(5)),
+        # A line reaches the caller a moment after the model call has ended.
+        _reply("Goodbye.", said_at=at(11.01)), _reply("Goodbye.", said_at=at(12.5)),
+        _reply("...", status="CLOSED", token=None, said_at=at(13)),
+    ]
+    spans = _handed_over_conversation() + _what_the_model_said()
+
+    _, written = _try(script, tmp_path, _qconnect_answers(replies, spans=spans), "A pizza, please", "No, thanks")
+    printed = capsys.readouterr().out
+
+    assert written["latest/assistance"]["said_by"] == [
+        [FRONT, "I will pass you to a colleague."],
+        [ORDERS, "Your pizza is ordered. Anything else?"],      # said in the first agent's turn, by the other one
+        [ORDERS, "Goodbye."],
+        [FRONT, "Goodbye."],                                     # the same words, a moment later: the second goodbye
+    ]
+    assert "who said what:" in printed
+    assert f"     {ORDERS}: Goodbye.\n     {FRONT}: Goodbye." in printed
+
+
+def test_a_line_the_trace_does_not_have_is_shown_without_an_agent(script, tmp_path, capsys):
+    replies = [_reply("Hello."), _reply("...", status="CLOSED", token=None)]
+
+    _, written = _try(script, tmp_path, _qconnect_answers(replies, spans=_handed_over_conversation()), "Hello")
+
+    assert written["latest/assistance"]["said_by"] == [["?", "Hello."]]
+
+
 def test_a_conversation_with_one_agent_is_shown_as_before(script, tmp_path, capsys):
     replies = [_reply("Restart the router.", status="READY", token=None)]
     spans = (_turn(ORDERS, 1, NOW), _tool_span("Retrieve", agent=ORDERS))
@@ -503,7 +569,7 @@ def test_a_conversation_with_one_agent_is_shown_as_before(script, tmp_path, caps
     printed = capsys.readouterr().out
 
     assert written["latest/assistance"]["answered_by"] == [ORDERS]
-    assert "who answered" not in printed
+    assert "who answered" not in printed and "who said what" not in printed
     assert "tools the agent called:" in printed and "     Retrieve: OK" in printed
     assert "latest/assistance: Retrieve OK" in printed
 

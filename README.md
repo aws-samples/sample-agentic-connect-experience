@@ -252,6 +252,8 @@ Connect asks four things of a hand-off, and each one fails in its own way when i
 
 All of this belongs to the experience that hands over. A version does not change once it is published, so when you change an experience that callers are handed to, deploy the stack of the experience that hands over as well: it publishes a new version of the changed agent and names that one.
 
+When the other agent is done it says goodbye and gives the conversation back, and the agent that handed over ends the call. Write that agent's prompt with `voice_agent_prompt(..., message_prefill=False)` and tell it to end the call without saying anything, as `assets/front_door/instructions.txt` does. With the default prompt it has to say something first, and the caller hears a second goodbye.
+
 Connect's limits apply: an agent can hand over to five others, and an agent that is handed a conversation cannot hand it on. The construct refuses both at synth time. The Connect documentation asks for an instance on the Connect Customer tier for hand-offs between AI agents.
 
 ### One stack per experience
@@ -455,6 +457,8 @@ An experience cannot be renamed once it is deployed: the name of a tool gateway 
 
 `voice_agent_prompt` writes the sections every voice agent needs (tool list, session variables, how to wrap what is spoken, an acknowledgment before each tool call, which language to speak), so you only state the agent's role and its instructions. Pass `follow_caller_language=[...]` with the languages of a multilingual voice to make the agent follow the caller when they switch language.
 
+The prompt it writes ends with the opening of a spoken message, as the prompt templates of Connect do, so every reply of the agent starts with something said. Pass `message_prefill=False` to leave that out for an agent that must sometimes act without a word, or for a model that does not accept such a prompt ([the Connect guide lists them](https://docs.aws.amazon.com/connect/latest/adminguide/create-ai-prompts.html#remove-assistant-message-prefill)).
+
 ### `KnowledgeBase` and `OutboundCaller`
 
 ```python
@@ -625,7 +629,7 @@ python scripts/try_agent.py --contact last --experience ChargerDoctor "My charge
 python scripts/try_agent.py --contact last --experience FrontDoor "My charger shows an error" "Yes, restart it" "No, thanks"
 ```
 
-It opens a session with the agent the way a contact flow does, sends each sentence the way the Lex bot sends what a caller says, and prints the agent's answers and every tool it called, with the result or the error of each. Several sentences are one conversation: each is said once the agent has answered the one before, which is how to reach a tool the agent only uses after the caller agrees. An agent can only run a tool in a session that has a contact, so `--contact last` puts the last call of the past 24 hours behind the session, and `--contact <id>` any other one. A call that has ended will do. When the agent hands the conversation to another one, the script lists the agents that answered, in order, and shows every tool with the agent that called it. The script creates a session and messages in the assistant, and nothing else.
+It opens a session with the agent the way a contact flow does, sends each sentence the way the Lex bot sends what a caller says, and prints the agent's answers and every tool it called, with the result or the error of each. Several sentences are one conversation: each is said once the agent has answered the one before, which is how to reach a tool the agent only uses after the caller agrees. An agent can only run a tool in a session that has a contact, so `--contact last` puts the last call of the past 24 hours behind the session, and `--contact <id>` any other one. A call that has ended will do. When the agent hands the conversation to another one, the script lists the agents that answered, in order, and shows every tool with the agent that called it and every line with the agent that said it. The script creates a session and messages in the assistant, and nothing else.
 
 A tool call that fails with "Target entity not found" means Connect found no security profile for the agent. The profile has to be on the agent's ARN without a qualifier, which is where the constructs put it; `diagnose_call.py` shows where it is.
 

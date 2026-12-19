@@ -47,6 +47,10 @@ class FrontDoorStack(Stack):
             prompt=voice_agent_prompt(
                 role=(CONTENT_PATH / "role.txt").read_text(),
                 instructions=(CONTENT_PATH / "instructions.txt").read_text(),
+                # When another agent gives the conversation back, the goodbye
+                # has been said: this agent must be able to end the call
+                # without adding a word.
+                message_prefill=False,
             ),
             model_id=AGENT_MODEL_ID,
             languages=read_json(CONTENT_PATH / "languages.json"),
