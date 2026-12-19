@@ -1678,10 +1678,14 @@ def test_the_flow_keeps_the_profile_fields_the_session_data_reads(app):
     assert _action(anyone, "GetCustomerProfile")["Parameters"]["ProfileResponseData"] == ["AccountNumber"]
     assert profile_fields({"customer_address": "$.CustomerEndpoint.Address"}) == ["AccountNumber"]
 
-    # A caller without a profile, or with several, is still answered.
-    assert {error["ErrorType"]: error["NextAction"] for error in look_up["Transitions"]["Errors"]
-            if error["ErrorType"] != "NoMatchingError"} == {
-        "NoneFoundError": look_up["Transitions"]["NextAction"], "MultipleFoundError": look_up["Transitions"]["NextAction"],
+    # A caller without a profile, or with several, is still answered. So is one
+    # who cannot be looked up at all: a call without a caller's number (a
+    # withheld number, a call from a browser) made the look-up fail, and the
+    # caller was told of a technical problem and hung up on (seen in a
+    # simulated call).
+    assert look_up["Transitions"]["NextAction"] == "Set voice"
+    assert {error["ErrorType"]: error["NextAction"] for error in look_up["Transitions"]["Errors"]} == {
+        "NoneFoundError": "Set voice", "MultipleFoundError": "Set voice", "NoMatchingError": "Set voice",
     }
 
 

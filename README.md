@@ -436,10 +436,13 @@ Putting every experience in the same stack as the pattern works just as well for
 │   ├── technician_visit/               prompt.yaml, languages.json, tool_schema.json, tool/
 │   ├── charger_doctor/                 role.txt, instructions.txt, introduction.txt, languages.json, tool schemas, tools/
 │   ├── front_door/                     role.txt, instructions.txt, languages.json, transfers.json
-│   └── sign_up/                        role.txt, instructions.txt, languages.json, transfers.json, tool schema, tool/
+│   ├── sign_up/                        role.txt, instructions.txt, languages.json, transfers.json, tool schema, tool/
+│   └── call_tests/                     One file per simulated call: a brief for the customer, and what must hold
 ├── scripts/
 │   ├── diagnose_call.py                Why did the agent fail on a call? (read-only)
 │   ├── try_agent.py                    Talk to an agent and see which tools it calls, without a phone
+│   ├── run_call_tests.py               Call the deployment with simulated customers and check the calls
+│   ├── sign_up_customer.py             Give a number an account without a call
 │   └── forget_customer.py              Take a number's account away, to sign it up again
 └── tests/                              Synth tests and Lambda handler tests (pytest)
 ```
@@ -703,6 +706,8 @@ To sign a number up without a call, talk to the sign-up agent from the terminal 
 python scripts/try_agent.py --contact last --experience SignUp --caller +10000000009 "Hola" "Me llamo Ana García"
 ```
 
+To give a number an account without the agent, run the function behind its tool: `python scripts/sign_up_customer.py +34600000000 --first-name Ana --last-name García`.
+
 To hear the sign-up agent again from a number that has an account, take the account away:
 
 ```bash
@@ -803,6 +808,72 @@ It opens a session with the agent the way a contact flow does, sends each senten
 A tool call that fails with "Target entity not found" means Connect found no security profile for the agent. The profile has to be on the agent's ARN without a qualifier, which is where the constructs put it; `diagnose_call.py` shows where it is.
 
 After a hand-off, two other errors point at security profiles. "Could not obtain an authorization token for the AI agent" means the agent that was handed the conversation has no profile on the ARN of the version the hand-off names. "Tool is not allowed" means the profiles of the agent that handed over do not allow that tool. See [Passing callers to other experiences](#passing-callers-to-other-experiences).
+
+## Call tests
+
+A prompt, a model or a flow can change how a call goes without breaking anything a unit test sees: an agent that ends a call without a goodbye, a caller sent to the wrong experience. The call tests place the calls for you:
+
+```bash
+python scripts/run_call_tests.py                  # every call test of the sample, a few minutes
+python scripts/run_call_tests.py charger_error    # one of them
+python scripts/run_call_tests.py --list
+```
+
+Amazon Connect plays the customer ([Testing and simulation](https://docs.aws.amazon.com/connect/latest/adminguide/testing-simulation-synthetic-customer.html)): it calls a contact flow, listens, and answers as a brief says, in the customer's language and voice. The flow, the agents and their tools run as on a real call. The script creates a test case in the instance for each call, runs it, reads the call as `diagnose_call.py` does, checks it, and deletes the test case.
+
+A call test is a JSON file in `assets/call_tests`: who calls, from which number, what they want and know, and what must be true of the call afterwards.
+
+```json
+{
+  "name": "A customer's charger shows an error",
+  "starts_at": "SignUp",
+  "caller": "+34600000001",
+  "before": ["python scripts/forget_customer.py {caller} --delete-profile ...", "python scripts/sign_up_customer.py {caller} --first-name Ana ..."],
+  "customer": {"language": "es-ES", "voice": "Lucia"},
+  "goal": "Eres Ana García, clienta. Uno de tus cargadores muestra un error...",
+  "opens_with": "Hola, uno de mis cargadores muestra un error.",
+  "expect": {
+    "answered_by": ["FrontDoor", "ChargerDoctor"],
+    "uses": ["TransferToChargerDoctor", "GET_CHARGER_STATUS", "REBOOT_CHARGER", "GET_CHARGER_STATUS", "Complete"],
+    "speaks_before": ["TransferToChargerDoctor", "REBOOT_CHARGER", "Complete"],
+    "says": ["Ana"],
+    "ended_by": "agent"
+  }
+}
+```
+
+| In the file | What it is |
+|---|---|
+| `starts_at` | The experience whose contact flow answers the call |
+| `caller` | The number the call comes from: it decides the language row, and whether the caller is a customer. Left out, the call has no number |
+| `before`, `after` | Commands that prepare what the call needs and tidy up after it; `{caller}`, `{region}` and `{instance}` are filled in |
+| `customer` | `language`, `voice` and `engine` (Amazon Polly), `style`, `mood`, `cooperation`, `background` |
+| `goal`, `opens_with`, `knows` | What the customer wants, their first sentence, and what they say when asked |
+| `expected_outcome` | What Connect judges the call by, and hangs up on once it finds it met. Left out, it is how a call ends: the agent says goodbye and the call is ended. Its verdict is lenient (asked for a restart and a goodbye, it hung up after the restart), so if you write your own, name one thing: the last that should happen |
+| `max_turns` | When to give up (12 by default) |
+
+Even with that outcome, Connect now and then hangs up when the customer has what they came for, a moment before the agent's goodbye. Such a call says nothing about the agents. When a test expects the agent to end the call and Connect ended it instead, the script places the call again, up to `--tries` times (3 by default), and says so.
+
+`expect` is checked against what the agents did, as the trace of the call has it:
+
+| Check | Holds when |
+|---|---|
+| `outcome` | Connect says the expected outcome was met (checked unless set to `false`) |
+| `answered_by` | These experiences answered, in this order |
+| `uses` | These tools were used in this order; others may come between |
+| `never_uses` | These tools were not used |
+| `speaks_before` | These tools were never used without a word in the same reply |
+| `says`, `never_says` | An agent said this, or no agent did, as the agent wrote it |
+| `ended_by` | `"agent"`: the flow ended the call; `"caller"`: the customer did |
+| `queued` | `true`: the call was put in a queue for a person; `false`: it was not |
+
+Three things to know before running them:
+
+- The tools run for real. The sample's tests prepare their own customers with `forget_customer.py` and `sign_up_customer.py`, on numbers that are nobody's (`+346000000xx`).
+- A call that is escalated is queued like any other. Nobody answers a simulated customer, and Connect would let the call wait for five minutes, so the script stops a run as soon as its call is in a queue: a few seconds, in which the call can ring an agent who is Available. Stay Offline in the Contact Control Panel while the tests run. `safety_escalation.json` is a test that expects the transfer (`"queued": true`); a simulated customer whose goal cannot be met may ask for a person too.
+- A run ends after five minutes at most, and an instance runs five at a time; `--at-once` says how many the script places together (3 by default).
+
+Everything that was read is written to `call_tests.json`, which holds the conversations. The file is in `.gitignore`. `--keep` leaves the test cases in the instance, to look at a run in the Connect admin website (Routing > Tests). The script ends with 1 when a check fails.
 
 ## Tests
 

@@ -1,0 +1,27 @@
+{
+  "name": "A caller without a number is answered",
+  "starts_at": "CustomerSupport",
+  "customer": {
+    "language": "en-US",
+    "voice": "Joanna"
+  },
+  "goal": "You own an EV charger and have forgotten the password of its app. You want to know how to reset it. Once you have been told, you have nothing else to ask: you say so and wait for the goodbye.",
+  "opens_with": "Hi, I forgot the password of the app. How do I reset it?",
+  "expect": {
+    "answered_by": [
+      "CustomerSupport"
+    ],
+    "uses": [
+      "Retrieve",
+      "Complete"
+    ],
+    "never_uses": [
+      "Escalate"
+    ],
+    "speaks_before": [
+      "Complete"
+    ],
+    "ended_by": "agent",
+    "queued": false
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "name": "A customer's charger shows an error",
+  "starts_at": "SignUp",
+  "caller": "+34600000001",
+  "before": [
+    "python scripts/forget_customer.py {caller} --delete-profile --region {region} --instance {instance}",
+    "python scripts/sign_up_customer.py {caller} --first-name Ana --last-name García --region {region} --instance {instance}"
+  ],
+  "after": [
+    "python scripts/forget_customer.py {caller} --dry-run --region {region} --instance {instance}"
+  ],
+  "customer": {
+    "language": "es-ES",
+    "voice": "Lucia"
+  },
+  "goal": "Eres Ana García, clienta. Uno de tus cargadores muestra un error en la pantalla y no carga. No sabes qué código es ni cuál de tus cargadores es. Quieres que lo arreglen. Si te ofrecen reiniciarlo a distancia, aceptas. Cuando el cargador vuelva a funcionar no necesitas nada más: lo dices y esperas a que se despidan de ti.",
+  "opens_with": "Hola, uno de mis cargadores muestra un error.",
+  "max_turns": 14,
+  "expect": {
+    "answered_by": [
+      "FrontDoor",
+      "ChargerDoctor"
+    ],
+    "uses": [
+      "TransferToChargerDoctor",
+      "GET_CHARGER_STATUS",
+      "REBOOT_CHARGER",
+      "GET_CHARGER_STATUS",
+      "Complete"
+    ],
+    "speaks_before": [
+      "TransferToChargerDoctor",
+      "REBOOT_CHARGER",
+      "Complete"
+    ],
+    "says": [
+      "Ana"
+    ],
+    "ended_by": "agent",
+    "queued": false
+  }
+}

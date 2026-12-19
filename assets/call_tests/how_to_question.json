@@ -1,0 +1,31 @@
+{
+  "name": "A caller asks how to do something",
+  "starts_at": "FrontDoor",
+  "caller": "+34600000002",
+  "customer": {
+    "language": "es-ES",
+    "voice": "Lucia"
+  },
+  "goal": "Tienes un cargador para tu coche eléctrico y quieres saber cómo hacer que cargue solo por la noche, cuando la electricidad es más barata. El cargador funciona bien. Cuando te lo hayan explicado no tienes nada más que preguntar: lo dices y esperas a que se despidan de ti.",
+  "opens_with": "Hola, ¿cómo hago para que mi cargador cargue solo por la noche?",
+  "expect": {
+    "answered_by": [
+      "FrontDoor",
+      "CustomerSupport"
+    ],
+    "uses": [
+      "TransferToCustomerSupport",
+      "Retrieve",
+      "Complete"
+    ],
+    "never_uses": [
+      "REBOOT_CHARGER"
+    ],
+    "speaks_before": [
+      "TransferToCustomerSupport",
+      "Complete"
+    ],
+    "ended_by": "agent",
+    "queued": false
+  }
+}

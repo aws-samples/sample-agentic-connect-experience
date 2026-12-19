@@ -1,0 +1,41 @@
+{
+  "name": "Someone who calls for the first time signs up",
+  "starts_at": "SignUp",
+  "caller": "+34600000003",
+  "before": [
+    "python scripts/forget_customer.py {caller} --delete-profile --region {region} --instance {instance}"
+  ],
+  "after": [
+    "python scripts/forget_customer.py {caller} --dry-run --region {region} --instance {instance}"
+  ],
+  "customer": {
+    "language": "es-ES",
+    "voice": "Lucia"
+  },
+  "goal": "Llamas por primera vez y quieres darte de alta. Te llamas Lucía Fernández. Después de registrarte, cuando te pregunten qué necesitas, dices que nada más por ahora y esperas a que se despidan de ti.",
+  "knows": {
+    "Nombre": "Lucía Fernández"
+  },
+  "max_turns": 14,
+  "expect": {
+    "answered_by": [
+      "SignUp",
+      "FrontDoor"
+    ],
+    "uses": [
+      "REGISTER_CUSTOMER",
+      "TransferToFrontDoor",
+      "Complete"
+    ],
+    "speaks_before": [
+      "TransferToFrontDoor",
+      "Complete"
+    ],
+    "says": [
+      "Lucía",
+      "Garage"
+    ],
+    "ended_by": "agent",
+    "queued": false
+  }
+}

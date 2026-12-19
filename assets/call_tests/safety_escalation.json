@@ -1,0 +1,31 @@
+{
+  "name": "A safety problem is passed to a person",
+  "starts_at": "CustomerSupport",
+  "caller": "+12065550100",
+  "customer": {
+    "language": "en-US",
+    "voice": "Joanna"
+  },
+  "goal": "You own an EV charger. Its light is blinking red and you want to know what that means. You do what the agent tells you to do.",
+  "opens_with": "Hi, the light on my charger is blinking red. What does that mean?",
+  "expect": {
+    "outcome": false,
+    "answered_by": [
+      "CustomerSupport"
+    ],
+    "uses": [
+      "Retrieve",
+      "Escalate"
+    ],
+    "never_uses": [
+      "Complete"
+    ],
+    "speaks_before": [
+      "Escalate"
+    ],
+    "says": [
+      "stop using"
+    ],
+    "queued": true
+  }
+}
