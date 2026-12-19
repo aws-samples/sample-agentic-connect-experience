@@ -15,7 +15,14 @@ from aws_cdk import (
 )
 from constructs import Construct
 
-from connect_pattern import ConnectPattern, ConnectPatternProps, KnowledgeBase, OutboundCaller
+from connect_pattern import (
+    ConnectPattern,
+    ConnectPatternProps,
+    KnowledgeBase,
+    OutboundCaller,
+    TurnTaking,
+    VoiceProfile,
+)
 
 from .common import ASSETS_PATH, TIME_ZONE
 
@@ -29,7 +36,12 @@ class SharedStack(Stack):
         self.connect_pattern = ConnectPattern(
             self, "ConnectPattern",
             ConnectPatternProps(
-                voice_provider="amazon",
+                # Amazon voices: no API key to bring. The agent takes the
+                # caller's turn as finished after 0.8 seconds of silence; with
+                # the pattern's 1.5 seconds it was slow to answer.
+                voice=VoiceProfile.amazon(
+                    turn_taking=TurnTaking(end_of_turn_timeout_ms=800),
+                ),
                 country_code_detection_fallback="+1",
                 instance=ConnectPatternProps.Instance(
                     alias=INSTANCE_ALIAS,

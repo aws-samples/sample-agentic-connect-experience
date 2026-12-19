@@ -141,7 +141,7 @@ ConnectPatternProps(
 What a profile changes:
 
 - **Speech recognition** is set on every locale of the Lex bot (`SpeechRecognitionSettings`). The pattern rebuilds the locales and creates a new bot version whenever it changes, because a bot version is immutable.
-- **Turn-taking** becomes Lex session attributes on the flow's "Get customer input" block: how long the caller may stay silent, whether they can interrupt the agent (`barge_in`), how confident the recognizer must be that they have finished (`end_of_turn_confidence`), and which languages to expect (`language_hints`). The last two apply to Advanced speech recognition. An experience can have its own with `Experience(turn_taking=...)`.
+- **Turn-taking** becomes Lex session attributes on the flow's "Get customer input" block: how long the caller may stay silent, whether they can interrupt the agent (`barge_in`), how confident the recognizer must be that they have finished (`end_of_turn_confidence`), and which languages to expect (`language_hints`). The last two apply to Advanced speech recognition. An experience can have its own with `Experience(turn_taking=...)`. The pattern waits for 1.5 seconds of silence before it takes the caller's turn as finished; the sample app sets 0.8, which makes the agent answer sooner, at the risk of taking a pause in the middle of a sentence for its end.
 - **`api_key`** creates the provider's secret with the key already in it, so there is no secret to fill in after the deploy. Pass it from a `NoEcho` CloudFormation parameter, as the sample does for the admin password.
 
 > With `speech_to_text=True`, pass `api_key` so the key is in the secret before the Lex bot is built.
@@ -273,7 +273,7 @@ AgenticConnectStack      ConnectPattern: instance, Lex bot, assistant, voice, qu
                                                 callers to those three
 ```
 
-- **You choose what is deployed by choosing stacks.** `cdk deploy ChargerDoctorStack` adds that experience (and deploys the shared stack first if needed). `cdk destroy ChargerDoctorStack` removes it and nothing else.
+- **You choose what is deployed by choosing stacks.** `cdk deploy ChargerDoctorStack` adds that experience (and deploys the shared stack first if needed). `cdk destroy ChargerDoctorStack` removes it and nothing else, once no other experience hands callers to it.
 - **A failed experience does not touch the others.** Its stack rolls back on its own.
 - **The shared stack never depends on an experience.** CDK turns what an experience reads (the instance, the assistant, the bot alias…) into CloudFormation exports of the shared stack. The usual rule for exports applies: the shared stack cannot change or remove a value while an experience stack still imports it.
 - **An experience that hands callers over depends on the ones it hands them to.** `cdk deploy FrontDoorStack` deploys the other three first, and they cannot be destroyed while `FrontDoorStack` exists.
@@ -362,6 +362,7 @@ Experience(
     prompt=voice_agent_prompt(
         role=(CONTENT_PATH / "role.txt").read_text(),
         instructions=(CONTENT_PATH / "instructions.txt").read_text(),
+        message_prefill=False,      # it ends a call that comes back to it without a word
     ),
     model_id=AGENT_MODEL_ID,
     languages=read_json(CONTENT_PATH / "languages.json"),
@@ -669,7 +670,7 @@ The tests synthesize the constructs in several configurations (each voice provid
 
 ## Cleanup
 
-`cdk destroy --all` tears down all resources, experience stacks first. `cdk destroy ChargerDoctorStack` removes one experience and leaves the rest running. A few things to be aware of:
+`cdk destroy --all` tears down all resources, experience stacks first. `cdk destroy FrontDoorStack` removes one experience and leaves the rest running. A few things to be aware of:
 
 - If a stack delete gets stuck on a Security Profile "in use" error, the AI agent hasn't finished tearing down its version-qualified associations yet — retry the delete after a minute, or delete the affected AI agent directly via `aws qconnect delete-ai-agent`.
 - The shared stack cannot be destroyed while an experience stack still exists.

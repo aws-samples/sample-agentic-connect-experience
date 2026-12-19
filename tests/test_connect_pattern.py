@@ -1547,6 +1547,23 @@ def test_sample_front_door_is_the_one_agent_that_can_say_nothing(sample):
     assert instructions.count("say NOTHING: emit no <message> at all in that reply") == 2
 
 
+def test_sample_agents_answer_sooner_than_the_pattern_does_by_default(sample):
+    """The voice profile of the shared stack sets how long a caller may stay
+    silent before their turn is over, for every experience. With the
+    pattern's 1.5 seconds the agent felt slow to answer on a call."""
+    _, templates = sample
+    waits = {}
+
+    for stack, experience in [
+        ("CustomerSupportStack", "CustomerSupport"), ("TechnicianVisitStack", "TechnicianVisit"),
+        ("ChargerDoctorStack", "ChargerDoctor"), ("FrontDoorStack", "FrontDoor"),
+    ]:
+        listen = _action(_flow(templates[stack], experience), "ConnectParticipantWithLexBot")
+        waits[stack] = listen["Parameters"]["LexSessionAttributes"]["x-amz-lex:audio:end-timeout-ms:*:*"]
+
+    assert set(waits.values()) == {"800"}, waits
+
+
 def test_sample_shared_stack_prints_what_is_needed_after_a_deploy(sample):
     _, templates = sample
     outputs = templates["AgenticConnectStack"].to_json()["Outputs"]
