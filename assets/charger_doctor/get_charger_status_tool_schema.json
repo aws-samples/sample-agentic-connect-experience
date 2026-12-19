@@ -1,17 +1,17 @@
 [
   {
     "name": "GET_CHARGER_STATUS",
-    "description": "Reads the live state of the customer's charger: whether it is ready, charging or stopped by an error, and the error code if there is one. Call this tool as soon as the customer reports a problem with their charger, and again after a restart to verify the result. Do NOT ask the customer for the error code before calling it.",
+    "description": "Lists the chargers of the customer's account with their live state: whether each one is ready, charging or stopped by an error, and the error code if there is one. Call this tool as soon as the customer reports a problem with a charger, and again after a restart to verify the result. Do NOT ask the customer for an error code or a serial number before calling it.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "customer_address": {
+        "account_number": {
           "type": "string",
-          "description": "Customer's address used to initiate the flow – mobile phone."
+          "description": "The customer's account number: the account_number variable."
         }
       },
       "required": [
-        "customer_address"
+        "account_number"
       ]
     },
     "outputSchema": {
@@ -19,35 +19,48 @@
       "properties": {
         "status": {
           "type": "string",
-          "description": "FOUND if the charger was read, LOOKUP_ERROR if it could not be read."
+          "description": "FOUND if the chargers were read, NO_ACCOUNT if the caller's number has no account, NO_CHARGERS if the account has none, LOOKUP_ERROR if they could not be read."
         },
-        "charger_id": {
-          "type": "string",
-          "description": "Identifier of the charger."
-        },
-        "model": {
-          "type": "string",
-          "description": "Charger model."
-        },
-        "state": {
-          "type": "string",
-          "description": "READY, CHARGING or ERROR."
-        },
-        "error_code": {
-          "type": "string",
-          "description": "Error code shown by the charger, such as E008, or NONE."
-        },
-        "firmware_version": {
-          "type": "string",
-          "description": "Installed firmware version."
-        },
-        "last_seen": {
-          "type": "string",
-          "description": "Last time the charger reported, in ISO 8601 format (UTC)."
+        "chargers": {
+          "type": "array",
+          "description": "The chargers of the account.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "charger_id": {
+                "type": "string",
+                "description": "Identifier of the charger, for REBOOT_CHARGER. Do not read it to the customer."
+              },
+              "name": {
+                "type": "string",
+                "description": "What the customer calls the charger, such as where it is installed."
+              },
+              "model": {
+                "type": "string",
+                "description": "Charger model."
+              },
+              "state": {
+                "type": "string",
+                "description": "READY, CHARGING or ERROR."
+              },
+              "error_code": {
+                "type": "string",
+                "description": "Error code shown by the charger, such as E008, or NONE."
+              },
+              "firmware_version": {
+                "type": "string",
+                "description": "Installed firmware version."
+              },
+              "last_seen": {
+                "type": "string",
+                "description": "Last time the charger reported, in ISO 8601 format (UTC)."
+              }
+            }
+          }
         },
         "reason": {
           "type": "string",
-          "description": "Error description when status is LOOKUP_ERROR."
+          "description": "What is wrong when status is not FOUND."
         }
       }
     }

@@ -8,10 +8,18 @@ that always go together:
 - the language rows it greets and speaks with, one per country code;
 - the contact flow that connects a caller to that agent.
 
-An experience can also hand its callers to other experiences (``Handoff``):
-its agent finds out what the caller needs and passes the conversation to the
-agent that deals with it. That is how one phone number reaches several
-experiences.
+An experience can also pass its callers on to other experiences. That is how
+one phone number reaches several experiences. Its agent finds out what the
+caller needs, and then:
+
+- ``Transfer``: the caller moves to the other experience. Its contact flow
+  takes the call: the caller hears its voice and its greeting, and its agent
+  goes on with the conversation;
+- ``Handoff``: the other agent joins this experience's conversation, with the
+  voice the caller has been hearing, and gives it back when it is done.
+
+An experience can also leave the callers it knows to another experience
+before it says a word (``KnownCallers``).
 
 Nothing here knows what the agent is for. The use case is entirely in what is
 passed in: the prompt, the tools, the documents and the language rows.
@@ -27,6 +35,7 @@ from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence
 
 from aws_cdk import (
+    Annotations,
     Fn,
     Stack,
     aws_connect as connect,
@@ -46,20 +55,32 @@ from .agents import (
     publish_for_handoff,
     security_profile_id,
     set_handoffs,
+    transfer_tool_name,
 )
 from .construct import ConnectPattern
 from .contact_flows import (
     AGENTIC_VOICE_FLOW_PATH,
     DEFAULT_SESSION_DATA,
+    SESSION_VARIABLES_PARAMETER,
+    TRANSFERRED_ATTRIBUTE,
+    add_known_callers,
+    add_transfers,
     content_fingerprint,
+    profile_fields,
     render_flow_template,
 )
 from .data_tables import create_language_table
 from .instance import deployment_id
 from .knowledge_base import KnowledgeBase
 from .mcp_tools import register_lambda_tool
+from .prompts import HANDOVER_TAG, accepts_message_prefill, without_message_prefill
 from .props import ConnectPatternProps
-from .voice import TurnTaking, set_voice_designer_metadata, set_voice_parameters
+from .voice import (
+    FALLBACK_VOICE_PROVIDER,
+    TurnTaking,
+    set_voice_designer_metadata,
+    set_voice_parameters,
+)
 
 
 @dataclass(frozen=True)
@@ -81,6 +102,52 @@ class Handoff:
     when: str
 
 
+@dataclass(frozen=True)
+class Transfer:
+    """Another experience this one can transfer its callers to.
+
+    The caller leaves this experience: the contact flow of the other one
+    takes the call from its start. The caller hears the other experience's
+    voice say its transfer prompt, and then talks to its agent, which is
+    given everything that was said so far. When that agent is done, its own
+    flow ends the call or queues the caller for a person; the call does not
+    come back.
+
+    ``when`` is what this experience's agent is told about the tool that
+    transfers the caller: when to use it, and what the team behind it does
+    and does not do ("Use this tool when the customer asks where an order
+    is. The orders team looks the order up. Do not use it for returns.").
+    """
+
+    experience: "Experience"
+    when: str
+
+
+@dataclass(frozen=True)
+class KnownCallers:
+    """The callers an experience does not answer itself: the ones it knows.
+
+    The flow of the experience looks every caller up in Customer Profiles by
+    the number they are calling from. A caller whose profile has a number in
+    ``field`` is handed to the flow of ``experience`` before anything is
+    said, and that experience answers them as its own caller. Anyone else is
+    answered by this experience.
+
+    That makes this experience the one for callers who are not customers
+    yet, on a number whose customers are answered elsewhere.
+
+    ``field`` is a field of the profile that only a customer of yours has a
+    number in: a profile alone does not make a customer, since Connect makes
+    a profile for every number that calls. The flow can tell that the field
+    holds a number of 1 or more, not that it holds any text: use an account
+    number made of digits, or an attribute of your own that you set to 1
+    (``"Attributes.Customer"``).
+    """
+
+    experience: "Experience"
+    field: str = "AccountNumber"
+
+
 class Experience(Construct):
     def __init__(
             self,
@@ -97,6 +164,8 @@ class Experience(Construct):
             knowledge_base: Optional[KnowledgeBase] = None,
             phone_number: Optional[connect.CfnPhoneNumber] = None,
             handoffs: Sequence[Handoff] = (),
+            transfers: Sequence[Transfer] = (),
+            known_callers: Optional[KnownCallers] = None,
             turn_taking: Optional[TurnTaking] = None,
             fallback_country_code: Optional[str] = None,
             flow_template: Optional[str] = None,
@@ -108,7 +177,10 @@ class Experience(Construct):
             hand or with ``connect_pattern.prompts.voice_agent_prompt``.
         :param languages: one row per country calling code (``"+34"``), with
             the columns the flow reads: language, voices, welcome prompt, error
-            message. Every row needs the same columns.
+            message. Every row needs the same columns. A row can also have a
+            ``transfer_prompt``: what a caller hears instead of the welcome
+            prompt when another experience transfers them to this one
+            (without it they hear the welcome prompt).
         :param time_zone: time zone of the language table (``"Europe/Madrid"``).
         :param name: name of the experience and of its contact flow. The agent
             is ``<name>Agent-<suffix>`` and the language table
@@ -116,7 +188,11 @@ class Experience(Construct):
             every deployment of the stack. Defaults to the construct ID.
             Unique within the pattern.
         :param model_id: model that runs the agent. Defaults to the default of
-            ``ConnectPatternProps.Prompt``.
+            ``ConnectPatternProps.Prompt``. Some models refuse a prompt that
+            ends with the opening of a spoken message, which is how the
+            prompt templates of Connect and ``voice_agent_prompt`` end. For
+            those the experience leaves that ending out of the prompt
+            (``connect_pattern.prompts.accepts_message_prefill``).
         :param tools: Lambda functions the agent can call as MCP tools.
         :param knowledge_base: documents the agent can search.
         :param phone_number: a phone number this experience answers. A number
@@ -125,7 +201,17 @@ class Experience(Construct):
             most five. They can be in other stacks, and they cannot hand
             callers on themselves: Connect allows one level. Deploy the stack
             of this experience after changing one of them, so that callers
-            who are handed over get the change.
+            who are handed over get the change. The voice does not change
+            when a caller is handed over, so the prompts of those experiences
+            should make their agents say who they are (``introduction`` of
+            ``voice_agent_prompt``); synth warns about the ones that do not.
+        :param transfers: the experiences this one can transfer its callers
+            to. They can be in other stacks. Each keeps its own voice, its
+            own greeting and its own way of ending the call, and a change to
+            one of them reaches the callers who are transferred to it
+            without deploying this experience again.
+        :param known_callers: where the callers this experience knows go
+            instead of being answered by it: ``KnownCallers(experience)``.
         :param turn_taking: how the bot listens in this experience. Defaults
             to the turn-taking of the pattern's voice profile.
         :param fallback_country_code: the language row used when the caller's
@@ -134,15 +220,32 @@ class Experience(Construct):
             voice flow shipped with the pattern (see ``contact_flows.py``).
         :param session_data: ``{{$.Custom.<name>}}`` prompt variables and the
             flow values they take. Defaults to the language name and the
-            customer's address.
+            customer's address. The flow looks the caller up in Customer
+            Profiles by their number, and a value such as
+            ``"$.Customer.FirstName"`` is that field of the profile it found.
+            A variable the flow has no value for reads ``(none)``.
         """
         super().__init__(scope, construct_id)
 
         self.name = name or construct_id
         self.pattern = pattern
+        # What is saved as the agent's prompt. A prompt that ends with the
+        # opening of a message is not saved for a model that refuses one.
+        self.prompt = prompt = prompt if accepts_message_prefill(model_id) else without_message_prefill(prompt)
         self.handoffs = tuple(handoffs)
+        self.transfers = tuple(transfers)
+        self.known_callers = known_callers
+        self.country_codes = tuple(sorted(languages))
 
         self._check_handoffs()
+        self._warn_about_unannounced_handoffs()
+        self._check_transfers()
+
+        if known_callers and known_callers.experience.pattern is not pattern:
+            raise ValueError(
+                f"Experience '{self.name}' cannot send the callers it knows to "
+                f"'{known_callers.experience.name}': it belongs to another ConnectPattern."
+            )
 
         fallback_country_code = fallback_country_code or pattern.country_code_detection_fallback
 
@@ -157,7 +260,11 @@ class Experience(Construct):
         language_table = ConnectPatternProps.DataTable(
             name=f"{self.name}DataTable",
             time_zone=time_zone,
-            table_definition=languages,
+            table_definition={
+                # The flow reads a transfer prompt from every row.
+                country_code: {"transfer_prompt": row["welcome_prompt"], **row} if "welcome_prompt" in row else row
+                for country_code, row in languages.items()
+            },
         )
 
         pattern.register_experience(self)
@@ -194,6 +301,7 @@ class Experience(Construct):
             mcp_tools,
             knowledge_base.association if knowledge_base else None,
             name_suffix=name_suffix,
+            transfers=[(transfer.experience.name, transfer.when) for transfer in self.transfers],
         )
 
         self.security_profile, profile_binding = create_agent_security_profile(
@@ -225,6 +333,20 @@ class Experience(Construct):
 
         if phone_number:
             self.answer_calls_to(phone_number)
+
+        # What an experience in another stack reads from this one when it
+        # passes callers to it, exported whether one does or not.
+        # CloudFormation refuses to remove an export that another stack still
+        # imports, and it updates this stack first. With the exports always
+        # there, starting or stopping to pass callers to this experience, or
+        # changing how, only changes the stack that passes them on.
+        for value in (
+                self.agent.attr_ai_agent_arn,
+                self.agent.attr_ai_agent_id,
+                self.security_profile.attr_security_profile_arn,
+                self.contact_flow.attr_contact_flow_arn,
+        ):
+            Stack.of(self).export_value(value)
 
     def _check_handoffs(self) -> None:
         """What Connect refuses, said before anything is deployed."""
@@ -258,6 +380,62 @@ class Experience(Construct):
                 raise ValueError(
                     f"Experience '{self.name}' does not say when to hand callers to '{other.name}'. "
                     f"What 'when' says is all its agent knows about the other one."
+                )
+
+    def _check_transfers(self) -> None:
+        names = [transfer.experience.name for transfer in self.transfers]
+        tools = [transfer_tool_name(name) for name in names]
+
+        for transfer, tool in zip(self.transfers, tools):
+            other = transfer.experience
+
+            if other.pattern is not self.pattern:
+                raise ValueError(
+                    f"Experience '{self.name}' cannot transfer callers to '{other.name}': "
+                    f"it belongs to another ConnectPattern."
+                )
+
+            if names.count(other.name) > 1:
+                raise ValueError(f"Experience '{self.name}' transfers callers to '{other.name}' more than once.")
+
+            if tools.count(tool) > 1:
+                raise ValueError(
+                    f"Experience '{self.name}' transfers callers to experiences whose names differ only "
+                    f"in characters a tool name cannot have: both would get the tool '{tool}'."
+                )
+
+            if not transfer.when.strip():
+                raise ValueError(
+                    f"Experience '{self.name}' does not say when to transfer callers to '{other.name}'. "
+                    f"What 'when' says is all its agent knows about the tool that transfers them."
+                )
+
+            # Not refused: the other experience then uses its fallback row.
+            # But the caller hears another language in the middle of the call.
+            missing = sorted(set(self.country_codes) - set(other.country_codes))
+
+            if missing:
+                Annotations.of(self).add_warning_v2(
+                    f"connect-pattern:transfer-changes-language:{other.name}",
+                    f"Experience '{self.name}' transfers callers to '{other.name}', which has no language "
+                    f"row for {', '.join(missing)}. Callers from there are spoken to in the language of "
+                    f"its fallback row after the transfer.",
+                )
+
+    def _warn_about_unannounced_handoffs(self) -> None:
+        """A hand-off to an agent that does not say who it is works, and the
+        caller cannot tell that it happened: the voice stays the same."""
+        for handoff in self.handoffs:
+            other = handoff.experience
+
+            if HANDOVER_TAG not in other.prompt:
+                Annotations.of(self).add_warning_v2(
+                    f"connect-pattern:handoff-without-introduction:{other.name}",
+                    f"Experience '{self.name}' hands callers to '{other.name}', whose prompt does not "
+                    f"say what to do when a conversation is handed to it. Its agent will carry on "
+                    f"in the same voice without a word about who it is, and the caller will not "
+                    f"notice the change. Write its prompt with voice_agent_prompt(introduction=...), "
+                    f"or add a {HANDOVER_TAG} section to a prompt written by hand.",
                 )
 
     def _hand_callers_over(self, *, after: Construct) -> None:
@@ -330,18 +508,32 @@ class Experience(Construct):
           queue (the pattern must have one)
         - ``${ESCALATION_HOLD_FLOW_ARN}`` and ``${ESCALATION_HOLD_FLOW_NAME}``: the
           flow a caller waits in after an escalation
-        - ``"${SESSION_DATA_ATTRS}"``: the session data
+        - ``"${SESSION_DATA_ATTRS}"``: the session data, and the names of its variables
+        - ``"${PROFILE_FIELDS}"``: the fields of the caller's customer profile
+          that the session data reads
         - ``"${COUNTRY_CODE_ATTRS}"``: the country codes that have a language
           row, and the fallback
         - ``"${LEX_SESSION_ATTRS}"``: the Lex session attributes of "Get customer
           input": the agent, the session, and the turn-taking
         - ``"${VOICE_PARAMETERS}"``: the "Set voice" parameters of the voice provider
         - ``"${TTS_PARAMETERS}"``: what the flow designer needs to display "Set voice"
+        - ``"${FALLBACK_VOICE_PARAMETERS}"`` and ``"${FALLBACK_TTS_PARAMETERS}"``: the
+          same two for the voice that says the error message, which is an Amazon
+          voice whatever the provider (see ``voice.FALLBACK_VOICE_PROVIDER``)
         - ``${COMPLETE_TOOL}`` and ``${ESCALATE_TOOL}``: the names of the two tools
           with which the agent gives the contact back to the flow, to branch on
+        - ``${TRANSFERRED_ATTRIBUTE}``: the contact attribute that says that the
+          caller was transferred here by another experience
+
+        The branches that transfer callers to other experiences are not in
+        the template: they are added to the rendered flow, one for each of
+        ``transfers`` (see ``contact_flows.add_transfers``). So is the branch
+        that hands the callers the experience knows to another one
+        (``contact_flows.add_known_callers``).
         """
         pattern = self.pattern
         secret = pattern.voice_provider_secret
+        session_data = dict(DEFAULT_SESSION_DATA if session_data is None else session_data)
 
         values = {
             "WISDOM_ASSISTANT_ARN": pattern.assistant.attr_assistant_arn,
@@ -354,7 +546,8 @@ class Experience(Construct):
             "SESSION_DATA_UPDATER_FUNC_NAME": pattern.session_data_updater_func.function_name,
             "COUNTRY_CODE_EXTRACTOR_FUNC_ARN": pattern.country_code_extractor_func.function_arn,
             "COUNTRY_CODE_EXTRACTOR_FUNC_NAME": pattern.country_code_extractor_func.function_name,
-            "SESSION_DATA_ATTRS": dict(DEFAULT_SESSION_DATA if session_data is None else session_data),
+            "SESSION_DATA_ATTRS": {**session_data, SESSION_VARIABLES_PARAMETER: ",".join(session_data)},
+            "PROFILE_FIELDS": profile_fields(session_data),
             "COUNTRY_CODE_ATTRS": {
                 "supported_country_codes": ",".join(country_codes),
                 "fallback_country_code": fallback_country_code,
@@ -369,8 +562,11 @@ class Experience(Construct):
                 secret.secret_arn if secret else None,
             ),
             "TTS_PARAMETERS": set_voice_designer_metadata(pattern.voice_provider),
+            "FALLBACK_VOICE_PARAMETERS": set_voice_parameters(FALLBACK_VOICE_PROVIDER),
+            "FALLBACK_TTS_PARAMETERS": set_voice_designer_metadata(FALLBACK_VOICE_PROVIDER),
             "COMPLETE_TOOL": COMPLETE_TOOL,
             "ESCALATE_TOOL": ESCALATE_TOOL,
+            "TRANSFERRED_ATTRIBUTE": TRANSFERRED_ATTRIBUTE,
             "CONTACT_FLOW_NAME": self.name,
             "DATA_TABLE_NAME": self.data_table.name,
             "DATA_TABLE_ID": Fn.select(3, Fn.split("/", self.data_table.attr_arn)),
@@ -386,6 +582,24 @@ class Experience(Construct):
             template = AGENTIC_VOICE_FLOW_PATH.read_text()
 
         content = render_flow_template(template, values)
+
+        if self.transfers:
+            content = add_transfers(content, [
+                (
+                    transfer_tool_name(transfer.experience.name),
+                    transfer.experience.name,
+                    transfer.experience.contact_flow.attr_contact_flow_arn,
+                )
+                for transfer in self.transfers
+            ])
+
+        if self.known_callers:
+            content = add_known_callers(
+                content,
+                self.known_callers.experience.name,
+                self.known_callers.experience.contact_flow.attr_contact_flow_arn,
+                self.known_callers.field,
+            )
 
         return connect.CfnContactFlow(
             self, "ContactFlow",

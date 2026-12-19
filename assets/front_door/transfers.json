@@ -1,0 +1,5 @@
+{
+  "ChargerDoctor": "Use this tool whenever the customer says that something is wrong with a charger they have: it shows an error, does not charge, is offline or does not connect to the internet, behaves in an unexpected way, or they only say that it has a problem, an issue or a fault. The charger diagnostics team looks up the chargers of the customer's account, reads what each one reports, explains the problem and can restart the charger. Do not use it for questions about how to install or use the product, or for technician visits.",
+  "TechnicianVisit": "Use this tool when the customer wants to arrange, change or decline a technician visit, or says when they are available for one. The technician visits team records their availability. Do not use it for anything else.",
+  "CustomerSupport": "Use this tool for questions that are not about a charger that is failing: how to install or set up the product, how to use the app, how charging works, their account. The customer support team answers from the support articles and cannot see the customer's chargers. Do not use it when the customer says that something is wrong with their charger."
+}

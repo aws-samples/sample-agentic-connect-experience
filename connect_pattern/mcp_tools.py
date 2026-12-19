@@ -6,6 +6,7 @@ selectable on an AI agent and grantable through a security profile.
 """
 
 from dataclasses import dataclass
+from typing import Any, Dict
 
 from aws_cdk import (
     CfnTag,
@@ -34,8 +35,13 @@ class RegisteredMcpTool:
     tool_name: str
     function: _lambda.Function
     gateway: agentcore.Gateway
+    # Where the gateway has the tool. An agent that uses the tool waits for it.
+    target: agentcore.GatewayTarget
     # AI agents and security profiles that use the tool must wait for this.
     association: connect.CfnIntegrationAssociation
+    # What the tool does and what it takes, as its schema file says.
+    description: str
+    input_schema: Dict[str, Any]
 
 
 def create_gateway_audience_updater(scope: Construct) -> cr.Provider:
@@ -112,12 +118,12 @@ def register_lambda_tool(
 
     depend_on_instance(instance, gateway)
 
-    agentcore.GatewayTarget.for_lambda(
+    target = agentcore.GatewayTarget.for_lambda(
         scope, f"{name}GatewayTarget",
         gateway_target_name=target_name,
         gateway=gateway,
         lambda_function=tool.function,
-        tool_schema=tool.schema,
+        tool_schema=agentcore.ToolSchema.from_local_asset(str(tool.schema)),
     )
 
     audience_update = CustomResource(
@@ -160,5 +166,8 @@ def register_lambda_tool(
         tool_name=f"{target_name}___{tool.name}",
         function=tool.function,
         gateway=gateway,
+        target=target,
         association=association,
+        description=tool.definition["description"],
+        input_schema=tool.definition["inputSchema"],
     )

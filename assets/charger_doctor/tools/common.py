@@ -1,9 +1,9 @@
 """Shared by the charger doctor tools.
 
-The "chargers" behind these tools are simulated: rows in a DynamoDB table,
-keyed by the customer's phone number. The first time a customer is looked up,
-a charger with a fault is registered for them, so that any caller can try the
-whole conversation (diagnose, explain, reboot, verify) with no set-up.
+The chargers behind these tools are rows in a DynamoDB table: the chargers of
+each account, with what each one last reported. An account gets its chargers
+when the customer signs up (``assets/sign_up/tool``). They are simulated:
+nothing is plugged in anywhere.
 """
 
 import json
@@ -14,14 +14,9 @@ import boto3
 
 table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
 
-# What a newly registered demo charger looks like: stopped by error E008
-# ("Meter communication lost. Restart the charger." in the knowledge base).
-DEMO_CHARGER = {
-    "model": "HomeCharge 11",
-    "firmware_version": "3.2.1",
-    "state": "ERROR",
-    "error_code": "E008",
-}
+# What the agent's account number variable reads when the number the customer
+# calls from has no account (connect_pattern/prompts.py).
+NO_VALUE = "(none)"
 
 
 def now() -> str:
@@ -37,20 +32,16 @@ def tool_result(result: dict) -> dict:
     return {"statusCode": 200, "body": json.dumps(result)}
 
 
-def find_charger(customer_address: str):
-    return table.get_item(Key={"CustomerAddress": customer_address}).get("Item")
+def has_account(account_number) -> bool:
+    return bool(account_number) and account_number != NO_VALUE
 
 
-def register_demo_charger(customer_address: str) -> dict:
-    digits = "".join(character for character in customer_address if character.isdigit())
+def chargers_of(account_number: str) -> list:
+    return table.query(
+        KeyConditionExpression="AccountNumber = :account",
+        ExpressionAttributeValues={":account": account_number},
+    )["Items"]
 
-    charger = {
-        "CustomerAddress": customer_address,
-        "charger_id": f"EVC-{digits[-4:] or '0000'}",
-        "last_seen": now(),
-        **DEMO_CHARGER,
-    }
 
-    table.put_item(Item=charger)
-
-    return charger
+def find_charger(account_number: str, charger_id: str):
+    return table.get_item(Key={"AccountNumber": account_number, "ChargerId": charger_id}).get("Item")

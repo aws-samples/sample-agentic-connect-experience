@@ -1,15 +1,16 @@
 """What every experience of the sample shares.
 
 The Connect instance and everything there is one of (``ConnectPattern``), the
-support articles two experiences answer from, and the Lambda function that
-places outbound calls. No experience lives here: each one is a stack of its
-own that reads from this one.
+support articles two experiences answer from, the chargers of the customers,
+and the Lambda function that places outbound calls. No experience lives
+here: each one is a stack of its own that reads from this one.
 """
 
 from aws_cdk import (
     CfnOutput,
     RemovalPolicy,
     Stack,
+    aws_dynamodb as dynamodb,
     aws_s3 as s3,
     aws_s3_deployment as s3_deployment,
 )
@@ -72,6 +73,16 @@ class SharedStack(Stack):
             self, "SupportArticles",
             pattern=self.connect_pattern,
             bucket=self._create_support_articles_bucket(),
+        )
+
+        # The chargers of every account, with what each one last reported.
+        # Signing up gives an account its chargers; the charger doctor reads
+        # and restarts them.
+        self.chargers = dynamodb.Table(
+            self, "ChargersTable",
+            partition_key=dynamodb.Attribute(name="AccountNumber", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="ChargerId", type=dynamodb.AttributeType.STRING),
+            removal_policy=RemovalPolicy.DESTROY,
         )
 
         # Places a call that runs any experience:

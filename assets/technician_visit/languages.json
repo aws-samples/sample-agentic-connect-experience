@@ -9,10 +9,11 @@
     "elevenlabs_voice": "gc61tTk93h3LBXPxew2V",
     "elevenlabs_model": "elevenlabs:eleven_flash_v2_5",
 
-    "amazon_voice": "MARCOS",
+    "amazon_voice": "RONALD",
     "amazon_model": "connect:agentic",
 
     "welcome_prompt": "Hola, le habla el servicio de atención al cliente. Nuestro sistema de monitorización está detectando indicios tempranos de que su cargador podría necesitar revisión. No hay ningún problema inmediato, pero nos gustaría enviar a un técnico para una revisión preventiva. ¿Podría indicarnos un par de horarios que le vengan bien en la próxima semana aproximadamente?",
+    "transfer_prompt": "Le atiende el equipo de visitas técnicas. ¿Quiere que organicemos ahora la visita del técnico?",
     "error_message": "Estamos experimentando un problema técnico. Le devolveremos la llamada en breve — disculpe las molestias."
   },
   "+1": {
@@ -25,10 +26,11 @@
     "elevenlabs_voice": "s3TPKV1kjDlVtZbl4Ksh",
     "elevenlabs_model": "elevenlabs:eleven_flash_v2_5",
 
-    "amazon_voice": "BLAKE",
+    "amazon_voice": "RONALD",
     "amazon_model": "connect:agentic",
 
     "welcome_prompt": "Hi, this is customer support. Our monitoring is picking up early signs that your charger may need attention. There's no immediate concern, but we'd like to send a technician for a preventive check. Could you share a couple of times that would work for you in the next week or so?",
+    "transfer_prompt": "You are through to the technician visits team. Shall we arrange the technician's visit now?",
     "error_message": "We're currently experiencing a technical issue. We'll call you back shortly — apologies for the inconvenience."
   }
 }

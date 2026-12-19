@@ -8,7 +8,6 @@ from aws_cdk import (
     Duration,
     RemovalPolicy,
     Stack,
-    aws_bedrockagentcore as agentcore,
     aws_dynamodb as dynamodb,
     aws_lambda as _lambda,
 )
@@ -16,7 +15,7 @@ from constructs import Construct
 
 from connect_pattern import ConnectPatternProps, Experience
 
-from .common import AGENT_MODEL_ID, ASSETS_PATH, LAMBDA_ARCHITECTURE, LAMBDA_RUNTIME, TIME_ZONE, read_json
+from .common import AGENT_MODEL_ID, ASSETS_PATH, LAMBDA_ARCHITECTURE, LAMBDA_RUNTIME, SESSION_DATA, TIME_ZONE, read_json
 from .shared_stack import SharedStack
 
 CONTENT_PATH = ASSETS_PATH / "technician_visit"
@@ -55,9 +54,10 @@ class TechnicianVisitStack(Stack):
                 ConnectPatternProps.McpTool(
                     name="UPDATE_TECHNICIAN_VISIT",
                     function=update_visit,
-                    schema=agentcore.ToolSchema.from_local_asset(str(CONTENT_PATH / "tool_schema.json")),
+                    schema=CONTENT_PATH / "tool_schema.json",
                 )
             ],
             languages=read_json(CONTENT_PATH / "languages.json"),
             time_zone=TIME_ZONE,
+            session_data=SESSION_DATA,
         )

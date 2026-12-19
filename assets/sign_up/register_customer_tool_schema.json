@@ -1,0 +1,65 @@
+[
+  {
+    "name": "REGISTER_CUSTOMER",
+    "description": "Registers the caller as a customer: gives the number they are calling from an account, under their name, with the chargers of that account. Call this tool as soon as the customer has said their name. It is safe to call it for a number that is registered already: it answers with the account that number has.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "customer_address": {
+          "type": "string",
+          "description": "The number the customer is calling from: the customer_address variable."
+        },
+        "first_name": {
+          "type": "string",
+          "description": "The customer's first name."
+        },
+        "last_name": {
+          "type": "string",
+          "description": "The customer's last name, if they said it."
+        }
+      },
+      "required": [
+        "customer_address",
+        "first_name"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "REGISTERED if the account was created, ALREADY_REGISTERED if the number had one, NAME_NEEDED or NO_PHONE_NUMBER if an input is missing, REGISTRATION_ERROR if it failed."
+        },
+        "account_number": {
+          "type": "string",
+          "description": "The customer's account number. Do not read it to the customer unless they ask."
+        },
+        "first_name": {
+          "type": "string",
+          "description": "The first name the account is under."
+        },
+        "chargers": {
+          "type": "array",
+          "description": "The chargers of the account.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "What the charger is called, such as where it is installed."
+              },
+              "model": {
+                "type": "string",
+                "description": "Charger model."
+              }
+            }
+          }
+        },
+        "reason": {
+          "type": "string",
+          "description": "What is wrong when the status is not REGISTERED or ALREADY_REGISTERED."
+        }
+      }
+    }
+  }
+]

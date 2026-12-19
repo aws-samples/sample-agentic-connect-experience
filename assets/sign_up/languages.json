@@ -1,0 +1,26 @@
+{
+  "+34": {
+    "language_code": "es-ES",
+    "language_name": "Spanish",
+    "deepgram_voice": "nestor",
+    "deepgram_model": "deepgram:aura-2",
+    "elevenlabs_voice": "gc61tTk93h3LBXPxew2V",
+    "elevenlabs_model": "elevenlabs:eleven_flash_v2_5",
+    "amazon_voice": "GEMMA",
+    "amazon_model": "connect:agentic",
+    "welcome_prompt": "Gracias por llamar. No tenemos registrado el número desde el que nos llama. Para darle de alta, ¿me dice su nombre y su apellido?",
+    "error_message": "Estamos experimentando un problema técnico. Le devolveremos la llamada en breve — disculpe las molestias."
+  },
+  "+1": {
+    "language_code": "en-US",
+    "language_name": "English",
+    "deepgram_voice": "arcas",
+    "deepgram_model": "deepgram:aura-2",
+    "elevenlabs_voice": "s3TPKV1kjDlVtZbl4Ksh",
+    "elevenlabs_model": "elevenlabs:eleven_flash_v2_5",
+    "amazon_voice": "GEMMA",
+    "amazon_model": "connect:agentic",
+    "welcome_prompt": "Thank you for calling. The number you are calling from is not registered with us. To register you, may I have your first and last name?",
+    "error_message": "We're currently experiencing a technical issue. We'll call you back shortly — apologies for the inconvenience."
+  }
+}

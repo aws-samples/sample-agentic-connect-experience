@@ -9,10 +9,11 @@
     "elevenlabs_voice": "gc61tTk93h3LBXPxew2V",
     "elevenlabs_model": "elevenlabs:eleven_flash_v2_5",
 
-    "amazon_voice": "MARCOS",
+    "amazon_voice": "BROOKE",
     "amazon_model": "connect:agentic",
 
     "welcome_prompt": "Bienvenido, ¿en qué podemos ayudarle?",
+    "transfer_prompt": "Le atiende el equipo de atención al cliente. ¿Quiere que le ayude con lo que acaba de comentar?",
     "error_message": "Estamos experimentando un problema técnico. Le devolveremos la llamada en breve — disculpe las molestias."
   },
   "+1": {
@@ -25,10 +26,11 @@
     "elevenlabs_voice": "s3TPKV1kjDlVtZbl4Ksh",
     "elevenlabs_model": "elevenlabs:eleven_flash_v2_5",
 
-    "amazon_voice": "BLAKE",
+    "amazon_voice": "BROOKE",
     "amazon_model": "connect:agentic",
 
     "welcome_prompt": "Welcome, how can we help you?",
+    "transfer_prompt": "You are through to customer support. Shall I help you with what you just mentioned?",
     "error_message": "We're currently experiencing a technical issue. We'll call you back shortly — apologies for the inconvenience."
   }
 }

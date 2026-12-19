@@ -6,9 +6,10 @@
     "deepgram_model": "deepgram:aura-2",
     "elevenlabs_voice": "gc61tTk93h3LBXPxew2V",
     "elevenlabs_model": "elevenlabs:eleven_flash_v2_5",
-    "amazon_voice": "MARCOS",
+    "amazon_voice": "KATIE",
     "amazon_model": "connect:agentic",
     "welcome_prompt": "Bienvenido al servicio de diagnóstico de cargadores. ¿Qué le ocurre a su cargador?",
+    "transfer_prompt": "Le atiende el equipo de diagnóstico de cargadores. ¿Quiere que revise su cargador ahora?",
     "error_message": "Estamos experimentando un problema técnico. Le devolveremos la llamada en breve — disculpe las molestias."
   },
   "+1": {
@@ -18,9 +19,10 @@
     "deepgram_model": "deepgram:aura-2",
     "elevenlabs_voice": "s3TPKV1kjDlVtZbl4Ksh",
     "elevenlabs_model": "elevenlabs:eleven_flash_v2_5",
-    "amazon_voice": "BLAKE",
+    "amazon_voice": "KATIE",
     "amazon_model": "connect:agentic",
     "welcome_prompt": "Welcome to charger diagnostics. What is happening with your charger?",
+    "transfer_prompt": "You are through to charger diagnostics. Shall I check your charger now?",
     "error_message": "We're currently experiencing a technical issue. We'll call you back shortly — apologies for the inconvenience."
   }
 }

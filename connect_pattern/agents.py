@@ -27,6 +27,7 @@ asks four things of a hand-off, each of which it refuses or fails without:
   other agent uses ("Tool is not allowed" otherwise).
 """
 
+import re
 from typing import List, Optional, Sequence, Tuple
 
 from aws_cdk import (
@@ -67,6 +68,18 @@ MAX_HANDOFFS = 5
 COMPLETE_TOOL = "Complete"
 ESCALATE_TOOL = "Escalate"
 
+# An agent can have more tools that give the contact back to the flow: one for
+# each experience it can transfer its caller to. The flow reads the tool that
+# was used and sends the caller to the contact flow of that experience.
+TRANSFER_TOOL_PREFIX = "TransferTo"
+
+
+def transfer_tool_name(experience_name: str) -> str:
+    """The name of the tool that transfers a caller to an experience. It is
+    what the flow branches on, and it has to be a name a model accepts for a
+    tool: letters and digits, 64 at most."""
+    return (TRANSFER_TOOL_PREFIX + re.sub(r"[^A-Za-z0-9]", "", experience_name))[:64]
+
 
 def _reason(description: str) -> dict:
     """What both tools take: one reason. It is what an agent that handed the
@@ -103,6 +116,18 @@ def _return_to_control_tools() -> List[wisdom.CfnAIAgent.ToolConfigurationProper
     ]
 
 
+def _transfer_tool(experience_name: str, when: str) -> wisdom.CfnAIAgent.ToolConfigurationProperty:
+    """A tool like the two reserved ones: using it ends the agent's part of
+    the conversation and gives the contact back to the flow."""
+    return wisdom.CfnAIAgent.ToolConfigurationProperty(
+        tool_name=transfer_tool_name(experience_name),
+        tool_type="RETURN_TO_CONTROL",
+        description=f"Transfer the customer to {experience_name}.",
+        instruction=wisdom.CfnAIAgent.ToolInstructionProperty(instruction=when),
+        input_schema=_reason("What the customer needs, in one sentence"),
+    )
+
+
 def _mcp_tool(tool: RegisteredMcpTool) -> wisdom.CfnAIAgent.ToolConfigurationProperty:
     safe_name = Fn.join("_", Fn.split("-", tool.function.function_name))
 
@@ -110,6 +135,14 @@ def _mcp_tool(tool: RegisteredMcpTool) -> wisdom.CfnAIAgent.ToolConfigurationPro
         tool_name=f"{safe_name}_",
         tool_type="MODEL_CONTEXT_PROTOCOL",
         tool_id=f"gateway_{tool.gateway.gateway_id}__{tool.tool_name}",
+        # What the model is told the tool does and takes. Left out, Connect
+        # copies both from the gateway when the agent is saved, and keeps the
+        # copy: after the schema of a deployed tool changed, its agent went
+        # on calling it with the old parameters, which the gateway refused
+        # ("Missing required field(s)", seen in a deployment). Written here,
+        # a change to the tool's schema is a change to the agent.
+        description=tool.description,
+        input_schema=tool.input_schema,
     )
 
 
@@ -147,13 +180,19 @@ def create_agent(
         mcp_tools: List[RegisteredMcpTool],
         kb_association: Optional[wisdom.CfnAssistantAssociation] = None,
         name_suffix: str = "",
+        transfers: Sequence[Tuple[str, str]] = (),
 ) -> Tuple[wisdom.CfnAIAgent, wisdom.CfnAIAgentVersion]:
     """Returns the agent and the version of it that is published when it is
     created. Calls run the agent as it was last saved.
 
     ``name_suffix`` is appended to the names of the prompt and of the agent,
-    which have to be unique within the assistant."""
+    which have to be unique within the assistant.
+
+    ``transfers`` are the experiences the agent can transfer its caller to:
+    ``(name of the experience, when to transfer)`` of each. The agent gets
+    one tool for each."""
     tool_configurations = _return_to_control_tools()
+    tool_configurations.extend(_transfer_tool(experience, when) for experience, when in transfers)
     tool_configurations.extend(_mcp_tool(tool) for tool in mcp_tools)
 
     if kb_association:
@@ -200,9 +239,11 @@ def create_agent(
     if kb_association:
         agent.node.add_dependency(kb_association)
 
-    # The agent can only reference tools of gateways the instance knows about.
+    # The agent can only reference tools of gateways the instance knows about,
+    # and a tool is in its gateway once the target is.
     for tool in mcp_tools:
         agent.node.add_dependency(tool.association)
+        agent.node.add_dependency(tool.target)
 
     agent_version = wisdom.CfnAIAgentVersion(
         scope, f"{props.name}Version",

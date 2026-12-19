@@ -6,6 +6,7 @@ language to speak. ``voice_agent_prompt`` writes that scaffolding, so a use
 case only states who the agent is and what it must do.
 """
 
+import re
 from typing import Optional, Sequence, Union
 
 DEFAULT_PERSONA = (
@@ -18,6 +19,10 @@ DEFAULT_PERSONA = (
 
 # Set on every contact by the flow (see contact_flows.DEFAULT_SESSION_DATA).
 DEFAULT_SESSION_VARIABLES = ("language_name", "customer_address")
+
+# What a session variable reads when the flow had no value for it (the Lambda
+# function that sets the session data writes it: assets/func_update_session_data).
+NO_VALUE = "(none)"
 
 _TOOLS = """\
 <tool_instructions>
@@ -43,23 +48,76 @@ Example: <message>How can I help you today?</message>
 Strict rules for the content inside <message> tags:
 - NEVER include angle brackets, XML/HTML/SSML tags, markdown syntax (asterisks, underscores, backticks), or any character that could be interpreted as markup. Write plain natural language only.
 - NEVER include URLs, email addresses, or file paths. If the retrieved content contains one, summarize it in words (e.g. "the settings page in your app") rather than reading it aloud.
-- NEVER include long digit runs, error codes, or serial numbers. If one is essential, spell it out with hyphens between short groups (e.g. "E-zero-zero-two" instead of "E002").
+- NEVER include long digit runs, error codes, or serial numbers. If one is essential, spell it out with hyphens between short groups, in the language you are speaking (e.g. "E-zero-zero-two" instead of "E002" in English).
 - End every <message> with a full stop, question mark, or exclamation mark. Never end mid-word or mid-clause.
 - Emit each <message> block as a complete unit. Do NOT split a single spoken sentence across two <message> blocks. Do NOT open a second <message> until the previous one is fully closed.
 
-Acknowledgment before a tool call: when you are about to call a tool, first emit one short <message> that tells the customer you are checking (e.g. "One moment while I check that."), then call the tool, then answer in a second <message> once the tool returns. Each <message> must be independently well-formed and end with terminal punctuation. Never leave the customer in silence while a tool runs.
+Acknowledgment before a tool call: when you are about to call a tool, first emit one short <message> that tells the customer what you are about to do (e.g. "One moment while I check that.", or "I will do that now." when the customer has just agreed to something), then call the tool, then answer in a second <message> once the tool returns. Each <message> must be independently well-formed and end with terminal punctuation. Never leave the customer in silence while a tool runs.
+
+Last words before a tool that ends your part of the conversation ("Complete", "Escalate", or a tool that transfers the customer): the customer hears nothing from you once you use it. In that same reply, first emit one short <message> with your last words to the customer (a goodbye, or who you are passing them to), and then call the tool. Never end a conversation without a word.
 </message_format>"""
 
 # Added to the message format of an agent whose prompt does not open a spoken
 # message for it: such an agent can act without a word.
 _SILENCE = (
-    "Exception to the acknowledgment before a tool call: when one of your instructions tells you to use a tool "
-    "without saying anything, emit no <message> at all in that reply."
+    "Exception to the acknowledgment before a tool call and to the last words before a tool that ends the "
+    "conversation: when one of your instructions tells you to use a tool without saying anything, emit no <message> "
+    "at all in that reply."
 )
+
+# How a conversation that another agent hands over looks to the agent that
+# gets it, as seen in the traces of such conversations: everything said so far,
+# the other agent's lines included as if they were its own, and then a last
+# message in the customer's place that is the other agent's note about the
+# customer. Nothing else tells the agent that it has just taken over.
+HANDOVER_TAG = "<handover>"
+
+_HANDOVER = HANDOVER_TAG + """
+A colleague may have answered the customer before you and passed the conversation on to you. You can tell that this has just happened when the latest message is not the customer speaking: it is your colleague's note about the customer, written in the third person (for example "The customer reports that ..."). Whatever was said to the customer before that note was said by your colleague, not by you.
+
+When the latest message is such a note:
+- Begin your first <message> by letting the customer know who is with them now: say hello and that they are talking to {introduction}. One short sentence, said once in the whole conversation. This is the exception to any instruction that tells you not to greet.
+- Go on in that same reply with what the customer needs, as your instructions say. The note and the conversation so far tell you what it is: do NOT ask the customer to repeat it.
+- Never mention the note, and never answer it as if the customer had said it.
+</handover>"""
 
 # What the prompt ends with by default: the opening of a spoken message, which
 # the model continues.
 _MESSAGE_PREFILL = "  - role: assistant\n    content: <message>\n"
+
+# Some models refuse a prompt that ends that way: Connect does not save it
+# ("Assistant prefill messages are not supported for the selected model") and
+# the deployment fails. The Connect guide names Claude Sonnet 4.6 and the
+# gpt-oss models; Claude Haiku 5.5 was refused in a deployment (December
+# 2026). Every Claude model from 4.6 on is taken to be the same: leaving the
+# opening out for a model that would have accepted it breaks nothing.
+_CLAUDE_VERSION = re.compile(r"claude-[a-z]+-(\d+)(?:-(\d{1,2}))?(?!\d)")
+_FIRST_CLAUDE_WITHOUT_PREFILL = (4, 6)
+_OTHER_MODELS_WITHOUT_PREFILL = ("gpt-oss",)
+
+_PREFILL_AT_THE_END = re.compile(r"\n[ \t]*-[ \t]*role:[ \t]*assistant[ \t]*\n[ \t]*content:[ \t]*<message>\s*\Z")
+
+
+def accepts_message_prefill(model_id: Optional[str]) -> bool:
+    """Whether a prompt for this model can end with the opening of a spoken
+    message. ``model_id`` is the ID as Connect takes it, with or without a
+    Region prefix (``us.anthropic.claude-haiku-5-5``)."""
+    if not model_id:
+        return True
+
+    if any(name in model_id for name in _OTHER_MODELS_WITHOUT_PREFILL):
+        return False
+
+    version = _CLAUDE_VERSION.search(model_id)
+
+    return not version or (int(version[1]), int(version[2] or 0)) < _FIRST_CLAUDE_WITHOUT_PREFILL
+
+
+def without_message_prefill(prompt: str) -> str:
+    """The prompt without the opening of a spoken message at its end, if it
+    has one. Nothing else changes: the prompt still tells the agent to wrap
+    what it says in <message> tags."""
+    return _PREFILL_AT_THE_END.sub("\n", prompt)
 
 _FIXED_LANGUAGE = """\
 <output_language>
@@ -121,6 +179,7 @@ def voice_agent_prompt(
         session_variables: Sequence[str] = DEFAULT_SESSION_VARIABLES,
         follow_caller_language: Optional[Sequence[str]] = None,
         knowledge_base_language: Optional[str] = None,
+        introduction: Optional[str] = None,
         message_prefill: bool = True,
 ) -> str:
     """Write the orchestration prompt of a voice agent.
@@ -136,6 +195,12 @@ def voice_agent_prompt(
     ``knowledge_base_language`` is the language the knowledge base articles
     are written in, for agents that have the ``Retrieve`` tool.
 
+    ``introduction`` is who the agent says it is when another agent hands it
+    a conversation ("the orders team"). Give one to every agent that callers
+    are handed to: the voice stays the same across a hand-off, so without it
+    nothing tells the caller that someone else has taken over. The agent says
+    it in the caller's language, and only when a conversation is handed to it.
+
     By default the prompt ends with the opening of a spoken message, which
     the model continues. That is how the prompt templates of Connect end: it
     reinforces the format, and it makes every reply of the agent start with
@@ -145,10 +210,14 @@ def voice_agent_prompt(
       takes a conversation back from another agent is the case: the goodbye
       has been said, and whatever it adds is a second one. Its instructions
       then say when to stay silent;
-    - for a model that does not take a prompt that ends that way (see "Remove
-      the assistant message prefill for specific models" in the Connect
-      administrator guide).
+    - for a model that does not take a prompt that ends that way and that
+      ``accepts_message_prefill`` does not know about. For the ones it knows
+      (Claude Sonnet 4.6 and later Claude models, gpt-oss) there is nothing
+      to pass: ``Experience`` leaves the ending out of the prompt by itself.
     """
+    if introduction is not None and not introduction.strip():
+        raise ValueError("introduction is empty. Say who the agent is, or leave it out.")
+
     knowledge_base_rule = (
         _KNOWLEDGE_BASE_RULE.format(language=knowledge_base_language) + "\n"
         if knowledge_base_language else ""
@@ -169,17 +238,19 @@ def voice_agent_prompt(
         _SYSTEM_VARIABLES,
         "<custom_variables>\n"
         + "\n".join(f"- {name}: {{{{$.Custom.{name}}}}}" for name in session_variables)
+        + f"\nA variable that reads {NO_VALUE} has no value in this conversation."
         + "\n</custom_variables>",
         "<instructions>\n"
         + (instructions.strip() if isinstance(instructions, str) else _numbered(instructions))
         + "\n</instructions>",
+        _HANDOVER.format(introduction=introduction.strip()) if introduction else None,
         _MESSAGE_FORMAT if message_prefill else _MESSAGE_FORMAT.replace(
             "\n</message_format>", f"\n\n{_SILENCE}\n</message_format>",
         ),
         language,
     ]
 
-    system = "\n\n".join(sections)
+    system = "\n\n".join(section for section in sections if section)
 
     return (
         "system: |\n"

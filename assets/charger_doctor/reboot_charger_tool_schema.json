@@ -1,13 +1,17 @@
 [
   {
     "name": "REBOOT_CHARGER",
-    "description": "Restarts the customer's charger remotely. A restart does not change the charger's configuration. Call this tool ONLY after the customer has explicitly agreed to the restart in this conversation, and never while the charger reports a safety fault.",
+    "description": "Restarts one of the customer's chargers remotely. A restart does not change the charger's configuration. Call this tool ONLY after the customer has explicitly agreed to the restart in this conversation, and never while the charger reports a safety fault.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "customer_address": {
+        "account_number": {
           "type": "string",
-          "description": "Customer's address used to initiate the flow – mobile phone."
+          "description": "The customer's account number: the account_number variable."
+        },
+        "charger_id": {
+          "type": "string",
+          "description": "The charger_id of the charger to restart, as GET_CHARGER_STATUS gave it."
         },
         "confirmed": {
           "type": "boolean",
@@ -15,7 +19,8 @@
         }
       },
       "required": [
-        "customer_address",
+        "account_number",
+        "charger_id",
         "confirmed"
       ]
     },
@@ -24,7 +29,7 @@
       "properties": {
         "status": {
           "type": "string",
-          "description": "REBOOTED if the restart was started, NOT_CONFIRMED if confirmed was not true, CHARGER_NOT_FOUND if the charger is unknown, or REBOOT_ERROR if the restart failed."
+          "description": "REBOOTED if the restart was started, NOT_CONFIRMED if confirmed was not true, CHARGER_NOT_FOUND if the account has no such charger, or REBOOT_ERROR if the restart failed."
         },
         "state": {
           "type": "string",

@@ -15,3 +15,6 @@ cdk.out
 diagnosis*.json
 # What scripts/try_agent.py writes: a conversation with an agent
 try_agent*.json
+
+# One-off experiments against a deployment: never part of the sample
+scripts/probe_*.py

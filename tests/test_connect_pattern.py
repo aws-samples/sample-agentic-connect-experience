@@ -2,11 +2,13 @@
 
 import json
 import re
+import tempfile
+from pathlib import Path
 
 import aws_cdk as cdk
 import pytest
-from aws_cdk import aws_bedrockagentcore as agentcore, aws_lambda as _lambda, aws_s3 as s3
-from aws_cdk.assertions import Template
+from aws_cdk import aws_lambda as _lambda, aws_s3 as s3
+from aws_cdk.assertions import Annotations, Match, Template
 
 from conftest import ENV, REPO_ROOT
 from connect_pattern import (
@@ -16,15 +18,21 @@ from connect_pattern import (
     ConnectPatternProps,
     Experience,
     KnowledgeBase,
+    KnownCallers,
     OutboundCaller,
+    Transfer,
     TurnTaking,
     VoiceProfile,
 )
-from connect_pattern.contact_flows import AGENTIC_VOICE_FLOW_PATH, render_flow_template
-from connect_pattern.prompts import voice_agent_prompt
-from stacks import ChargerDoctorStack, CustomerSupportStack, FrontDoorStack, SharedStack, TechnicianVisitStack
+from connect_pattern.agents import transfer_tool_name
+from connect_pattern.contact_flows import AGENTIC_VOICE_FLOW_PATH, profile_fields, render_flow_template
+from connect_pattern.prompts import NO_VALUE, accepts_message_prefill, voice_agent_prompt, without_message_prefill
+from stacks import ChargerDoctorStack, CustomerSupportStack, FrontDoorStack, SharedStack, SignUpStack, TechnicianVisitStack
+from stacks.common import AGENT_MODEL_ID
 
 PROMPT = voice_agent_prompt(role="You take orders for a pizzeria.", instructions=["Ask what the customer wants."])
+# Where the tests write the schema files of the tools they make up.
+TOOL_SCHEMAS = Path(tempfile.mkdtemp())
 LANGUAGES = DEFAULT_LANG_DEFINITION
 
 
@@ -57,7 +65,25 @@ def _experience(scope, pattern, construct_id="Orders", **overrides) -> Experienc
     return Experience(scope, construct_id, **arguments)
 
 
-def _tool(scope, name="PLACE_ORDER") -> ConnectPatternProps.McpTool:
+def _tool_schema(name="PLACE_ORDER", takes=("pizza",), **changes) -> Path:
+    """A file that describes a tool, as an AgentCore gateway takes it."""
+    definition = {
+        "name": name,
+        "description": "Places the order.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {key: {"type": "string", "description": f"The {key} the customer wants."} for key in takes},
+            "required": list(takes),
+        },
+    }
+    definition.update(changes)
+    path = TOOL_SCHEMAS / f"{name}-{'-'.join(takes)}-{len(list(TOOL_SCHEMAS.iterdir()))}.json"
+    path.write_text(json.dumps([{key: value for key, value in definition.items() if value is not None}]))
+
+    return path
+
+
+def _tool(scope, name="PLACE_ORDER", takes=("pizza",)) -> ConnectPatternProps.McpTool:
     function = _lambda.Function(
         scope, "Function",
         runtime=_lambda.Runtime.PYTHON_3_14,
@@ -65,17 +91,7 @@ def _tool(scope, name="PLACE_ORDER") -> ConnectPatternProps.McpTool:
         code=_lambda.Code.from_inline("def handler(event, context): return {}"),
     )
 
-    return ConnectPatternProps.McpTool(
-        name=name,
-        function=function,
-        schema=agentcore.ToolSchema.from_inline([
-            agentcore.ToolDefinition(
-                name=name,
-                description="Places the order.",
-                input_schema=agentcore.SchemaDefinition(type=agentcore.SchemaDefinitionType.OBJECT),
-            )
-        ]),
-    )
+    return ConnectPatternProps.McpTool(name=name, function=function, schema=_tool_schema(name, takes))
 
 
 def _flow(template: Template, name: str) -> dict:
@@ -626,6 +642,67 @@ def test_experience_agent_gets_the_tools_and_knowledge_base_it_was_given(app):
     assert tools[-1]["ToolId"] == "aws_service__qconnect_Retrieve"
 
 
+def _agent_with_tool(takes=("pizza",)):
+    """The agent of an experience with one tool, and the gateway target of the tool."""
+    app = cdk.App()
+    stack, pattern = _pattern(app)
+    _experience(stack, pattern, tools=[_tool(stack, takes=takes)])
+    template = Template.from_stack(stack)
+
+    return _only(template, "AWS::Wisdom::AIAgent"), _only(template, "AWS::BedrockAgentCore::GatewayTarget")
+
+
+def test_an_agent_is_told_what_a_tool_takes_by_the_tools_own_file():
+    """Left to itself, Connect copies a tool's description and input schema
+    from the gateway when the agent is saved, and keeps that copy. After the
+    schema of a deployed tool changed, its agent still called the tool with
+    the old parameters, and the gateway refused every call (seen in a
+    deployment: "Missing required field(s)")."""
+    (_, agent), (target_id, _) = _agent_with_tool()
+    (tool,) = [
+        tool for tool in agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]
+        if tool["ToolType"] == "MODEL_CONTEXT_PROTOCOL"
+    ]
+
+    assert tool["Description"] == "Places the order."
+    assert tool["InputSchema"] == {
+        "type": "object",
+        "properties": {"pizza": {"type": "string", "description": "The pizza the customer wants."}},
+        "required": ["pizza"],
+    }
+    # The tool is in its gateway before the agent names it.
+    assert target_id in agent["DependsOn"]
+
+    # So a change to what the tool takes is a change to the agent, which
+    # CloudFormation then saves again, and to the gateway.
+    (_, changed_agent), (_, changed_target) = _agent_with_tool(takes=("pizza", "size"))
+    (_, same_agent), (_, same_target) = _agent_with_tool()
+    _, target = _agent_with_tool()[1]
+
+    assert changed_agent["Properties"] != agent["Properties"] and same_agent["Properties"] == agent["Properties"]
+    assert changed_target["Properties"] != target["Properties"] and same_target["Properties"] == target["Properties"]
+
+
+def test_a_tool_schema_that_does_not_describe_the_tool_is_refused(app):
+    stack = cdk.Stack(app, "Tools", env=ENV)
+    function = _tool(stack).function
+
+    with pytest.raises(ValueError, match="describes 0 tools called 'CANCEL_ORDER'"):
+        ConnectPatternProps.McpTool(name="CANCEL_ORDER", function=function, schema=_tool_schema("PLACE_ORDER"))
+
+    with pytest.raises(ValueError, match="gives 'PLACE_ORDER' no inputSchema"):
+        ConnectPatternProps.McpTool(name="PLACE_ORDER", function=function, schema=_tool_schema(inputSchema=None))
+
+    with pytest.raises(ValueError, match="gives 'PLACE_ORDER' no description"):
+        ConnectPatternProps.McpTool(name="PLACE_ORDER", function=function, schema=_tool_schema(description=""))
+
+    # A path as text, and a file that holds the definition alone, are taken too.
+    alone = TOOL_SCHEMAS / "alone.json"
+    alone.write_text(json.dumps(json.loads(_tool_schema().read_text())[0]))
+
+    assert ConnectPatternProps.McpTool(name="PLACE_ORDER", function=function, schema=str(alone)).definition["name"] == "PLACE_ORDER"
+
+
 def test_the_two_tools_that_give_the_contact_back_are_the_ones_connect_reserves(app):
     """Connect recognises them by their exact names. Seen in an account: an
     agent whose tool was called "COMPLETE" could not be handed a conversation
@@ -716,6 +793,80 @@ def test_experience_prompt_reaches_the_agent_unchanged(app):
     text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
 
     assert text == PROMPT
+
+
+PREFILL = '\n  - role: assistant\n    content: <message>\n'
+
+
+@pytest.mark.parametrize("model_id, accepts", [
+    (None, True),
+    ("us.amazon.nova-pro-v1:0", True),
+    ("us.anthropic.claude-haiku-4-5-20251001-v1:0", True),
+    ("global.anthropic.claude-sonnet-4-5-20250929-v1:0", True),
+    ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", True),
+    ("anthropic.claude-3-haiku-20240307-v1:0", True),
+    ("us.anthropic.claude-opus-4-1-20250805-v1:0", True),
+    ("us.anthropic.claude-sonnet-4-20250514-v1:0", True),
+    ("us.openai.gpt-5.6-luna", True),
+    # Named by the Connect guide.
+    ("us.anthropic.claude-sonnet-4-6", False),
+    ("anthropic.claude-sonnet-4-6", False),
+    ("openai.gpt-oss-20b-1:0", False),
+    ("openai.gpt-oss-120b-1:0", False),
+    # Refused when a deployment tried to save the prompt.
+    ("us.anthropic.claude-haiku-5-5", False),
+    ("global.anthropic.claude-haiku-5-5", False),
+    # Taken to be the same: every Claude model after 4.6.
+    ("eu.anthropic.claude-sonnet-5", False),
+    ("us.anthropic.claude-sonnet-5-5", False),
+    ("us.anthropic.claude-opus-4-6", False),
+])
+def test_which_models_take_a_prompt_that_ends_with_the_opening_of_a_message(model_id, accepts):
+    assert accepts_message_prefill(model_id) is accepts
+
+
+def test_the_opening_of_a_message_can_be_taken_off_the_end_of_a_prompt():
+    yaml = pytest.importorskip("yaml")
+
+    assert PROMPT.endswith(PREFILL)
+
+    without = without_message_prefill(PROMPT)
+
+    assert without == PROMPT[:-len(PREFILL)] + "\n"
+    assert yaml.safe_load(without)["messages"] == ["{{$.conversationHistory}}"]
+    assert yaml.safe_load(without)["system"] == yaml.safe_load(PROMPT)["system"]
+    assert without_message_prefill(without) == without
+
+    # A prompt written by hand, with other indentation and no last line break.
+    by_hand = 'system: Be brief.\nmessages:\n- "{{$.conversationHistory}}"\n- role: assistant\n  content: <message>'
+
+    assert without_message_prefill(by_hand) == 'system: Be brief.\nmessages:\n- "{{$.conversationHistory}}"\n'
+
+    # Only at the end, and only the opening of a message.
+    for untouched in (
+            'system: |\n  Never write:\n  - role: assistant\n    content: <message>\n  in a reply.\nmessages:\n- "{{$.conversationHistory}}"\n',
+            'system: Be brief.\nmessages:\n- "{{$.conversationHistory}}"\n- role: assistant\n  content: Hello\n',
+            'system: Be brief.\nmessages:\n- "{{$.conversationHistory}}"\n- role: user\n  content: <message>\n',
+    ):
+        assert without_message_prefill(untouched) == untouched
+
+
+@pytest.mark.parametrize("model_id, saved", [
+    (None, PROMPT),
+    ("us.anthropic.claude-haiku-4-5-20251001-v1:0", PROMPT),
+    # Connect refuses to save a prompt with that ending for this model: the
+    # deployment of the stack fails.
+    ("us.anthropic.claude-haiku-5-5", without_message_prefill(PROMPT)),
+])
+def test_experience_leaves_the_opening_of_a_message_out_for_a_model_that_refuses_it(app, model_id, saved):
+    stack, pattern = _pattern(app)
+    experience = _experience(stack, pattern, model_id=model_id)
+
+    (prompt,) = Template.from_stack(stack).find_resources("AWS::Wisdom::AIPrompt").values()
+
+    assert prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"] == saved
+    assert experience.prompt == saved
+    assert saved.endswith(PREFILL) is (model_id != "us.anthropic.claude-haiku-5-5")
 
 
 def test_two_experiences_cannot_share_a_name(app):
@@ -866,10 +1017,25 @@ def test_nothing_is_added_to_an_experience_that_callers_are_handed_to():
     with_front_desk, _ = _front_desk()
     without, _ = _front_desk(front_desk=False)
 
-    for stack in ("Shared", "Orders", "Returns"):
-        assert with_front_desk[stack].to_json()["Resources"] == without[stack].to_json()["Resources"]
+    assert with_front_desk["Shared"].to_json()["Resources"] == without["Shared"].to_json()["Resources"]
 
-    assert set(with_front_desk["Orders"].to_json()["Outputs"]) > set(without["Orders"].to_json().get("Outputs", {}))
+    # Not even an export: what another stack reads from an experience is
+    # exported whether one does or not. CloudFormation updates these stacks
+    # first and refuses to remove an export that is still imported, so a
+    # hand-off that is taken away again would otherwise block the deploy.
+    for stack in ("Orders", "Returns"):
+        assert with_front_desk[stack].to_json() == without[stack].to_json()
+
+    exported = [output["Value"] for output in without["Orders"].to_json()["Outputs"].values()]
+    agent, _ = _only(without["Orders"], "AWS::Wisdom::AIAgent")
+    profile, _ = _only(without["Orders"], "AWS::Connect::SecurityProfile")
+    flow, _ = _only(without["Orders"], "AWS::Connect::ContactFlow")
+
+    for value in (
+            {"Fn::GetAtt": [agent, "AIAgentArn"]}, {"Fn::GetAtt": [agent, "AIAgentId"]},
+            {"Fn::GetAtt": [profile, "SecurityProfileArn"]}, {"Fn::GetAtt": [flow, "ContactFlowArn"]},
+    ):
+        assert value in exported
 
 
 def test_a_handoff_names_a_version_published_for_it_that_has_the_agents_security_profile(handing_over):
@@ -1030,6 +1196,33 @@ def test_an_experience_that_hands_nobody_over_has_none_of_it(app):
     _count(template, Wisdom__AIAgentVersion=1)
 
 
+def _handoff_warnings(stack: cdk.Stack) -> list:
+    return [
+        message.entry.data
+        for message in Annotations.from_stack(stack).find_warning("*", Match.string_like_regexp("hands callers to"))
+    ]
+
+
+def test_synth_warns_about_a_handoff_the_caller_would_not_notice(app):
+    """It works, so it is not refused. But nothing in the deployment shows that
+    the caller hears one voice go on as if nothing had happened."""
+    stack, pattern = _pattern(app)
+    introduced = _experience(stack, pattern, "Orders", prompt=voice_agent_prompt(
+        role="You take orders for a pizzeria.", instructions=["Ask what the customer wants."], introduction="the orders team",
+    ))
+    unannounced = _experience(stack, pattern, "Returns")
+
+    _experience(
+        stack, pattern, "FrontDesk",
+        handoffs=[Handoff(introduced, when=WHEN_ORDERS), Handoff(unannounced, when=WHEN_RETURNS)],
+    )
+
+    (warning,) = _handoff_warnings(stack)
+
+    assert "Experience 'FrontDesk' hands callers to 'Returns'" in warning
+    assert "voice_agent_prompt(introduction=...)" in warning and "<handover>" in warning
+
+
 def test_handoffs_connect_would_refuse_are_refused_before_anything_is_deployed(app):
     stack, pattern = _pattern(app)
     others = [_experience(stack, pattern, f"Desk{number}") for number in range(6)]
@@ -1059,7 +1252,491 @@ def test_handoffs_connect_would_refuse_are_refused_before_anything_is_deployed(a
     assert sorted(pattern.experiences) == ["Desk0", "Desk1", "Desk2", "Desk3", "Desk4", "Desk5", "Front"]
 
 
+# --- Transfers: an experience sends its callers to the flow of another ---------------------------
+
+def _reception(orders_prompt=PROMPT, when_orders=WHEN_ORDERS, reception=True):
+    """A pattern, two experiences in a stack each, and one more that
+    transfers its callers to those two. Returns the template of every stack,
+    the stacks and the assembly."""
+    app = cdk.App()
+    shared, pattern = _pattern(app)
+    stacks = {name: cdk.Stack(app, name, env=ENV) for name in ("Orders", "Returns", "Reception")}
+
+    orders = _experience(stacks["Orders"], pattern, "Orders", prompt=orders_prompt, tools=[_tool(stacks["Orders"])])
+    returns = _experience(stacks["Returns"], pattern, "Returns")
+
+    if reception:
+        _experience(
+            stacks["Reception"], pattern, "Reception",
+            transfers=[Transfer(orders, when=when_orders), Transfer(returns, when=WHEN_RETURNS)],
+        )
+
+    assembly = app.synth()
+
+    return {name: Template.from_stack(stack) for name, stack in {"Shared": shared, **stacks}.items()}, stacks, assembly
+
+
+@pytest.fixture(scope="module")
+def transferring():
+    return _reception()
+
+
+def _tools(template: Template) -> list:
+    _, agent = _only(template, "AWS::Wisdom::AIAgent")
+
+    return agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]
+
+
+def _flow_references(template: Template, name: str) -> list:
+    """What the content of a flow reads from elsewhere, in the order it does."""
+    (flow,) = template.find_resources("AWS::Connect::ContactFlow", {"Properties": {"Name": name}}).values()
+
+    return [part for part in flow["Properties"]["Content"]["Fn::Join"][1] if not isinstance(part, str)]
+
+
+def test_the_agent_gets_one_tool_for_each_experience_it_can_transfer_its_caller_to(transferring):
+    templates, _, _ = transferring
+    tools = _tools(templates["Reception"])
+
+    # After the two reserved ones, in the order the transfers were given.
+    assert [(tool["ToolName"], tool["ToolType"]) for tool in tools] == [
+        ("Complete", "RETURN_TO_CONTROL"), ("Escalate", "RETURN_TO_CONTROL"),
+        ("TransferToOrders", "RETURN_TO_CONTROL"), ("TransferToReturns", "RETURN_TO_CONTROL"),
+    ]
+
+    to_orders, to_returns = tools[2:]
+
+    # What the experience says about the other one is all its agent knows about the tool.
+    assert to_orders["Instruction"] == {"Instruction": WHEN_ORDERS} and to_returns["Instruction"] == {"Instruction": WHEN_RETURNS}
+    assert to_orders["Description"] == "Transfer the customer to Orders."
+    # Like the reserved tools: it gives the contact back to the flow with one reason, and has no ID.
+    assert to_orders["InputSchema"]["required"] == ["reason"] and "ToolId" not in to_orders
+
+    # A name a model accepts for a tool, whatever the experience is called.
+    assert transfer_tool_name("Order desk #2 (Madrid)") == "TransferToOrderdesk2Madrid"
+    assert len(transfer_tool_name("x" * 100)) == 64
+
+
+def test_the_flow_sends_the_caller_to_the_flow_of_the_experience_the_agent_chose(transferring):
+    templates, _, _ = transferring
+    flow = _flow(templates["Reception"], "Reception")
+    check = _action_by_id(flow, "Check contact attributes")
+    branches = {condition["Condition"]["Operands"][0]: condition["NextAction"] for condition in check["Transitions"]["Conditions"]}
+
+    assert branches == {
+        "Complete": "Disconnect 2", "Escalate": "Set hold flow",
+        "TransferToOrders": "Mark transfer to Orders", "TransferToReturns": "Mark transfer to Returns",
+    }
+    assert all(condition["Condition"]["Operator"] == "Equals" for condition in check["Transitions"]["Conditions"])
+
+    for name in ("Orders", "Returns"):
+        mark, transfer = _action_by_id(flow, f"Mark transfer to {name}"), _action_by_id(flow, f"Transfer to {name}")
+
+        # The other flow is told that the caller comes from a transfer...
+        assert mark["Type"] == "UpdateContactAttributes"
+        assert mark["Parameters"] == {"Attributes": {"transferred": "true"}, "TargetContact": "Current"}
+        # ...and the caller is transferred also when it cannot be told.
+        assert _next_actions(mark) == {f"Transfer to {name}"}
+
+        assert transfer["Type"] == "TransferToFlow" and transfer["Parameters"] == {"ContactFlowId": "REFERENCE"}
+        # A transfer that fails ends where a tool the flow does not know ends: the error message.
+        assert _next_actions(transfer) == {check["Transitions"]["NextAction"]} == {"Set fallback voice 2"}
+
+    # The flows are the other experiences' own, read from their stacks.
+    read = _flow_references(templates["Reception"], "Reception")
+    theirs = [
+        _read_from(templates[name], {"Fn::GetAtt": [_only(templates[name], "AWS::Connect::ContactFlow")[0], "ContactFlowArn"]})
+        for name in ("Orders", "Returns")
+    ]
+
+    # Each is read twice: by the block and by what the flow designer shows for it.
+    assert theirs[0] != theirs[1] and [read.count(flow_arn) for flow_arn in theirs] == [2, 2]
+
+    # The flow is whole, and the designer has every block.
+    identifiers = {action["Identifier"] for action in flow["Actions"]}
+
+    assert {target for action in flow["Actions"] for target in _next_actions(action)} <= identifiers
+    assert set(flow["Metadata"]["ActionMetadata"]) == identifiers
+    assert [entry["value"] for entry in flow["Metadata"]["ActionMetadata"]["Check contact attributes"]["conditionMetadata"]] == [
+        "Complete", "Escalate", "TransferToOrders", "TransferToReturns",
+    ]
+    assert flow["Metadata"]["ActionMetadata"]["Transfer to Orders"]["parameters"] == {"ContactFlowId": {"displayName": "Orders"}}
+
+
+def test_a_transfer_needs_none_of_what_a_handoff_needs(transferring):
+    """The other agent is reached through its own flow, as a caller reaches
+    it: no version of it is published, no security profile is lent, and the
+    experience that transfers has no function to attach profiles."""
+    templates, _, assembly = transferring
+    reception = templates["Reception"]
+
+    _count(reception, Wisdom__AIAgentVersion=1)
+    assert _bindings(reception) == {}
+    # No more functions than an experience that passes nobody on.
+    assert len(reception.find_resources("AWS::Lambda::Function")) == len(templates["Returns"].find_resources("AWS::Lambda::Function"))
+    assert "MultiAgentConfigurations" not in _only(reception, "AWS::Wisdom::AIAgent")[1]["Properties"]["Configuration"][
+        "OrchestrationAIAgentConfiguration"]
+
+    # Nothing is added to the experiences callers are transferred to.
+    without, _, _ = _reception(reception=False)
+
+    assert templates["Shared"].to_json()["Resources"] == without["Shared"].to_json()["Resources"]
+
+    for stack in ("Orders", "Returns"):
+        assert templates[stack].to_json() == without[stack].to_json()
+
+    dependencies = {
+        stack.stack_name: [dependency.id for dependency in stack.dependencies if not dependency.id.endswith(".assets")]
+        for stack in assembly.stacks
+    }
+
+    assert dependencies["Reception"] == ["Shared", "Orders", "Returns"]
+
+
+def test_a_change_to_an_experience_reaches_transferred_callers_by_deploying_it_alone():
+    """Unlike a hand-off, which names a published version of the other agent."""
+    as_it_was, _, _ = _reception()
+    another_prompt = voice_agent_prompt(role="You take orders for a bakery.", instructions=["Ask what the customer wants."])
+    changed, _, _ = _reception(orders_prompt=another_prompt)
+
+    assert changed["Orders"].to_json() != as_it_was["Orders"].to_json()
+    assert changed["Reception"].to_json() == as_it_was["Reception"].to_json()
+
+    # What the one that transfers says about the other is its own business.
+    reworded, _, _ = _reception(when_orders="Use this tool for every customer who is hungry.")
+
+    assert reworded["Orders"].to_json() == as_it_was["Orders"].to_json()
+    assert reworded["Reception"].to_json() != as_it_was["Reception"].to_json()
+
+
+def test_an_experience_without_transfers_has_none_of_it(app):
+    stack, pattern = _pattern(app)
+    _experience(stack, pattern)
+    template = Template.from_stack(stack)
+
+    assert [tool["ToolName"] for tool in _tools(template)] == ["Complete", "Escalate"]
+    assert not [action for action in _flow(template, "Orders")["Actions"] if action["Type"] == "TransferToFlow"]
+
+
+def test_transfers_that_cannot_work_are_refused_before_anything_is_deployed(app):
+    stack, pattern = _pattern(app)
+    orders = _experience(stack, pattern, "Orders")
+
+    with pytest.raises(ValueError, match="transfers callers to 'Orders' more than once"):
+        _experience(stack, pattern, "Twice", transfers=[Transfer(orders, when="Always."), Transfer(orders, when="Never.")])
+
+    with pytest.raises(ValueError, match="does not say when to transfer callers to 'Orders'"):
+        _experience(stack, pattern, "Silent", transfers=[Transfer(orders, when=" ")])
+
+    # Two names that give one tool name: the flow could not tell them apart.
+    spaced = _experience(stack, pattern, "Order Desk")
+    joined = _experience(stack, pattern, "OrderDesk")
+
+    with pytest.raises(ValueError, match="both would get the tool 'TransferToOrderDesk'"):
+        _experience(stack, pattern, "Lobby", transfers=[Transfer(spaced, when="Always."), Transfer(joined, when="Sometimes.")])
+
+    elsewhere = cdk.Stack(app, "Elsewhere", env=ENV)
+    another_pattern = ConnectPattern(elsewhere, "ConnectPattern", _props(instance=ConnectPatternProps.Instance(alias="another")))
+
+    with pytest.raises(ValueError, match="cannot transfer callers to 'Orders': it belongs to another ConnectPattern"):
+        _experience(elsewhere, another_pattern, "Stranger", transfers=[Transfer(orders, when="Always.")])
+
+    assert sorted(pattern.experiences) == ["Order Desk", "OrderDesk", "Orders"]
+
+    # A flow of one's own must have the block the branches are added to.
+    without_branch = AGENTIC_VOICE_FLOW_PATH.read_text().replace("$.Lex.SessionAttributes.Tool", "$.Lex.SessionAttributes.Other")
+
+    with pytest.raises(ValueError, match="needs one block that branches on"):
+        _experience(stack, pattern, "Custom", flow_template=without_branch, transfers=[Transfer(orders, when="Always.")])
+
+
+def test_an_experience_can_transfer_callers_on_who_were_transferred_to_it(app):
+    """A transfer goes through the flows, so it has no limit of depth, unlike a hand-off."""
+    stack, pattern = _pattern(app)
+    orders = _experience(stack, pattern, "Orders")
+    desk = _experience(stack, pattern, "Desk", transfers=[Transfer(orders, when="Always.")])
+    _experience(stack, pattern, "Lobby", transfers=[Transfer(desk, when="Always.")])
+
+    template = Template.from_stack(stack)
+
+    assert _action_by_id(_flow(template, "Lobby"), "Transfer to Desk")["Type"] == "TransferToFlow"
+    assert _action_by_id(_flow(template, "Desk"), "Transfer to Orders")["Type"] == "TransferToFlow"
+
+
+def test_synth_warns_about_a_transfer_that_changes_the_language_the_caller_hears(app):
+    stack, pattern = _pattern(app)
+    english = _experience(stack, pattern, "English")
+    both_rows = {"+1": LANGUAGES["+1"], "+34": dict(LANGUAGES["+1"], language_code="es-ES", language_name="Spanish")}
+    both = _experience(stack, pattern, "Both", languages=both_rows)
+
+    _experience(
+        stack, pattern, "Reception", languages=both_rows,
+        transfers=[Transfer(english, when="Always."), Transfer(both, when="Sometimes.")],
+    )
+
+    (warning,) = [
+        message.entry.data
+        for message in Annotations.from_stack(stack).find_warning("*", Match.string_like_regexp("transfers callers to"))
+    ]
+
+    assert "Experience 'Reception' transfers callers to 'English', which has no language row for +34" in warning
+
+
+def test_a_transferred_caller_is_greeted_with_the_transfer_prompt_of_the_experience(orders_flow):
+    """The welcome prompt is written for someone who has just called. A
+    caller who is transferred has been talking for a while."""
+    by_id = {action["Identifier"]: action for action in orders_flow["Actions"]}
+    welcome = _only_action(orders_flow, "$.DataTables.LangConfig.welcome_prompt")
+    check = by_id["Check transfer"]
+
+    # Once the session is set up, the flow looks at how the caller got here:
+    # the contact attribute that a flow sets before it transfers a caller.
+    assert by_id["Update session data"]["Transitions"]["NextAction"] == "Check transfer"
+    assert check["Type"] == "Compare" and check["Parameters"] == {"ComparisonValue": "$.Attributes.transferred"}
+    assert [(c["Condition"], c["NextAction"]) for c in check["Transitions"]["Conditions"]] == [
+        ({"Operator": "Equals", "Operands": ["true"]}, "Play transfer prompt"),
+    ]
+    # Anyone else is welcomed as before.
+    assert check["Transitions"]["NextAction"] == welcome["Identifier"]
+    assert check["Transitions"]["Errors"] == [{"NextAction": welcome["Identifier"], "ErrorType": "NoMatchingCondition"}]
+
+    said = by_id["Play transfer prompt"]
+
+    assert said["Type"] == "MessageParticipant" and said["Parameters"]["Text"] == "$.DataTables.LangConfig.transfer_prompt"
+    assert said["Transitions"]["NextAction"] == "Get customer input" == welcome["Transitions"]["NextAction"]
+    # A transfer prompt that cannot be said: the welcome prompt.
+    assert said["Transitions"]["Errors"] == [{"NextAction": welcome["Identifier"], "ErrorType": "NoMatchingError"}]
+
+    # The language row is read with it.
+    assert "transfer_prompt" in _action(orders_flow, "EvaluateDataTableValues")["Parameters"]["Queries"][0]["Attributes"]
+
+
+def _language_values(template: Template, column: str) -> list:
+    """The values a language table has in a column, one per row."""
+    (attribute,) = [
+        name for name, resource in template.find_resources("AWS::Connect::DataTableAttribute").items()
+        if resource["Properties"]["Name"] == column
+    ]
+
+    return [
+        value["AttributeValue"]
+        for record in template.find_resources("AWS::Connect::DataTableRecord").values()
+        for value in record["Properties"]["DataTableRecord"]["Values"]
+        if value["AttributeId"] == {"Fn::GetAtt": [attribute, "AttributeId"]}
+    ]
+
+
+def test_a_language_row_without_a_transfer_prompt_gets_its_welcome_prompt(app):
+    stack, pattern = _pattern(app)
+    rows = {
+        "+1": dict(LANGUAGES["+1"], welcome_prompt="Welcome."),
+        "+34": dict(LANGUAGES["+1"], welcome_prompt="Bienvenido.", transfer_prompt="Le atiende el equipo de pedidos."),
+    }
+    _experience(stack, pattern, languages=rows)
+    template = Template.from_stack(stack)
+
+    assert sorted(_language_values(template, "transfer_prompt")) == ["Le atiende el equipo de pedidos.", "Welcome."]
+    assert sorted(_language_values(template, "welcome_prompt")) == ["Bienvenido.", "Welcome."]
+    # What was passed in is left as it was.
+    assert "transfer_prompt" not in rows["+1"]
+
+
+# --- Known callers: an experience leaves the callers it knows to another --------------------------
+
+def _newcomers(known=lambda desk: KnownCallers(desk), newcomers=True, **experience):
+    """A pattern, an experience for customers, and one in another stack that
+    answers everyone else. Returns the template of every stack."""
+    app = cdk.App()
+    shared, pattern = _pattern(app)
+    stacks = {name: cdk.Stack(app, name, env=ENV) for name in ("Desk", "Newcomers")}
+    desk = _experience(stacks["Desk"], pattern, "Desk")
+
+    if newcomers:
+        _experience(stacks["Newcomers"], pattern, "Newcomers", known_callers=known(desk), **experience)
+
+    app.synth()
+
+    return {name: Template.from_stack(stack) for name, stack in {"Shared": shared, **stacks}.items()}
+
+
+def test_a_caller_the_experience_knows_is_handed_to_another_before_anything_is_said():
+    templates = _newcomers()
+    flow = _flow(templates["Newcomers"], "Newcomers")
+    by_id = {action["Identifier"]: action for action in flow["Actions"]}
+    look_up, check, send = by_id["Get profile"], by_id["Check known caller"], by_id["Send known caller to Desk"]
+
+    # The look-up of the caller is the first thing the flow does...
+    assert flow["StartAction"] == "Set logging" and by_id["Set logging"]["Transitions"]["NextAction"] == "Get profile"
+    assert look_up["Parameters"]["ProfileRequestData"] == {"IdentifierName": "_phone", "IdentifierValue": "$.CustomerEndpoint.Address"}
+    assert look_up["Parameters"]["ProfileResponseData"] == ["AccountNumber"]
+
+    # ...and one profile with a number in the field makes a known caller.
+    assert look_up["Transitions"]["NextAction"] == "Check known caller"
+    assert check["Type"] == "Compare" and check["Parameters"] == {"ComparisonValue": "$.Customer.AccountNumber"}
+    assert check["Transitions"]["Conditions"] == [
+        {"NextAction": "Send known caller to Desk", "Condition": {"Operator": "NumberGreaterOrEqualTo", "Operands": ["1"]}},
+    ]
+    assert send["Type"] == "TransferToFlow" and send["Parameters"] == {"ContactFlowId": "REFERENCE"}
+
+    # Nothing is said, and nothing is set, before the caller is handed on:
+    # the other experience answers them as its own caller, with its welcome prompt.
+    on_the_way = [by_id[identifier]["Type"] for identifier in ("Set logging", "Get profile", "Check known caller")]
+
+    assert on_the_way == ["UpdateFlowLoggingBehavior", "GetCustomerProfile", "Compare"]
+    assert '"transferred": "true"' not in json.dumps(flow)
+
+    # Anyone else is answered here, from the first block a caller of this
+    # flow gets: no profile, several, a profile without the number, a
+    # look-up that failed, a hand-over that failed.
+    assert {error["ErrorType"] for error in look_up["Transitions"]["Errors"]} == {"NoMatchingError", "MultipleFoundError", "NoneFoundError"}
+    assert {error["NextAction"] for error in look_up["Transitions"]["Errors"]} == {"Extract country code"}
+    assert check["Transitions"]["NextAction"] == "Extract country code"
+    assert check["Transitions"]["Errors"] == [{"NextAction": "Extract country code", "ErrorType": "NoMatchingCondition"}]
+    assert _next_actions(send) == {"Extract country code"}
+    # The flow then goes on as it always did, without a second look-up.
+    assert by_id["Load lang config"]["Transitions"]["NextAction"] == "Set voice"
+
+    # The flow is whole: nothing dangles, every block can be reached and the designer has them all.
+    reached, todo = set(), [flow["StartAction"]]
+
+    while todo:
+        identifier = todo.pop()
+
+        if identifier not in reached:
+            reached.add(identifier)
+            todo.extend(_next_actions(by_id[identifier]))
+
+    assert reached == set(by_id) == set(flow["Metadata"]["ActionMetadata"])
+
+    # The flow the caller is handed to is the other experience's own, which
+    # is not changed by it, and neither is its stack.
+    desk_flow = _read_from(templates["Desk"], {"Fn::GetAtt": [_only(templates["Desk"], "AWS::Connect::ContactFlow")[0], "ContactFlowArn"]})
+    theirs = _flow(templates["Desk"], "Desk")
+
+    assert _flow_references(templates["Newcomers"], "Newcomers").count(desk_flow) == 2
+    assert _action_by_id(theirs, "Load lang config")["Transitions"]["NextAction"] == "Get profile"
+    assert "Check known caller" not in json.dumps(theirs)
+    assert templates["Desk"].to_json() == _newcomers(newcomers=False)["Desk"].to_json()
+
+
+def test_what_makes_a_caller_known_is_a_field_of_their_profile_that_you_choose():
+    templates = _newcomers(
+        known=lambda desk: KnownCallers(desk, field="Attributes.Customer"),
+        session_data={"customer_name": "$.Customer.FirstName"},
+    )
+    flow = _flow(templates["Newcomers"], "Newcomers")
+
+    assert _action_by_id(flow, "Check known caller")["Parameters"] == {"ComparisonValue": "$.Customer.Attributes.Customer"}
+    # The look-up keeps the field next to what the session data reads.
+    assert _action(flow, "GetCustomerProfile")["Parameters"]["ProfileResponseData"] == ["Attributes.Customer", "FirstName"]
+
+
+def test_known_callers_that_cannot_be_handed_on_are_refused_before_anything_is_deployed(app):
+    stack, pattern = _pattern(app)
+    desk = _experience(stack, pattern, "Desk")
+
+    without_look_up = AGENTIC_VOICE_FLOW_PATH.read_text().replace('"Type": "GetCustomerProfile"', '"Type": "Wait"')
+
+    with pytest.raises(ValueError, match="needs one block that looks the caller up"):
+        _experience(stack, pattern, "Custom", flow_template=without_look_up, known_callers=KnownCallers(desk))
+
+    elsewhere = cdk.Stack(app, "Elsewhere", env=ENV)
+    another_pattern = ConnectPattern(elsewhere, "ConnectPattern", _props(instance=ConnectPatternProps.Instance(alias="another")))
+
+    with pytest.raises(ValueError, match="cannot send the callers it knows to 'Desk': it belongs to another ConnectPattern"):
+        _experience(elsewhere, another_pattern, "Stranger", known_callers=KnownCallers(desk))
+
+
+# --- Customer profiles: what the flow finds for the caller reaches the agent --------------------
+
+def test_the_flow_keeps_the_profile_fields_the_session_data_reads(app):
+    """The look-up of the caller only keeps the fields it is asked for."""
+    stack, pattern = _pattern(app)
+    session_data = {
+        "language_name": "$.DataTables.LangConfig.language_name",
+        "customer_name": "$.Customer.FirstName",
+        "plan": "$.Customer.Attributes.Plan",
+        "also_the_name": "$.Customer.FirstName",
+    }
+    _experience(stack, pattern, "Members", session_data=session_data)
+    _experience(stack, pattern, "Anyone")
+    template = Template.from_stack(stack)
+
+    members, anyone = _flow(template, "Members"), _flow(template, "Anyone")
+    look_up = _action(members, "GetCustomerProfile")
+
+    # By the number the caller is calling from, as before.
+    assert look_up["Parameters"]["ProfileRequestData"] == {"IdentifierName": "_phone", "IdentifierValue": "$.CustomerEndpoint.Address"}
+    assert look_up["Parameters"]["ProfileResponseData"] == ["Attributes.Plan", "FirstName"]
+    # The function that sets the session data is also told the names of all
+    # the variables, and sets every one of them whatever it is passed.
+    assert _action_by_id(members, "Update session data")["Parameters"]["LambdaInvocationAttributes"] == {
+        **session_data, "_variables": "language_name,customer_name,plan,also_the_name",
+    }
+
+    # A flow whose session data reads nothing of the profile keeps what it always kept.
+    assert _action(anyone, "GetCustomerProfile")["Parameters"]["ProfileResponseData"] == ["AccountNumber"]
+    assert profile_fields({"customer_address": "$.CustomerEndpoint.Address"}) == ["AccountNumber"]
+
+    # A caller without a profile, or with several, is still answered.
+    assert {error["ErrorType"]: error["NextAction"] for error in look_up["Transitions"]["Errors"]
+            if error["ErrorType"] != "NoMatchingError"} == {
+        "NoneFoundError": look_up["Transitions"]["NextAction"], "MultipleFoundError": look_up["Transitions"]["NextAction"],
+    }
+
+
+def test_a_prompt_says_what_a_variable_without_a_value_reads():
+    prompt = voice_agent_prompt(
+        role="You take orders.", instructions=["Take the order."],
+        session_variables=("language_name", "customer_name"),
+    )
+
+    assert "- customer_name: {{$.Custom.customer_name}}\n" in prompt
+    assert f"A variable that reads {NO_VALUE} has no value in this conversation.\n  </custom_variables>" in prompt
+
+
+def test_a_tool_can_be_allowed_to_use_the_customer_profiles_of_the_instance(app):
+    shared, pattern = _pattern(app)
+    stack = cdk.Stack(app, "Members", env=ENV)
+    tool = _tool(stack, "REGISTER")
+
+    pattern.grant_customer_profiles(tool.function, "profile:SearchProfiles", "profile:CreateProfile")
+
+    statements = [
+        statement
+        for policy in Template.from_stack(stack).find_resources("AWS::IAM::Policy").values()
+        for statement in policy["Properties"]["PolicyDocument"]["Statement"]
+    ]
+    domain = _only(Template.from_stack(shared), "AWS::CustomerProfiles::Domain")[1]["Properties"]["DomainName"]
+    key, _ = _only(Template.from_stack(shared), "AWS::KMS::Key", lambda name, _: "ProfilesKey" in name)
+
+    (on_the_domain,) = [statement for statement in statements if "profile:SearchProfiles" in statement["Action"]]
+
+    # The two actions, on the domain of this instance and no other.
+    assert on_the_domain["Action"] == ["profile:SearchProfiles", "profile:CreateProfile"]
+    assert on_the_domain["Effect"] == "Allow"
+    assert json.dumps(on_the_domain["Resource"]).count(":profile:us-east-1:111122223333:domains/") == 1
+    assert pattern.customer_profiles_domain_name == pattern.customer_profiles_domain.domain_name
+    assert "amazon-connect-" in json.dumps(domain) and "-domain" in json.dumps(domain)
+
+    # And the key the profiles are encrypted with.
+    (on_the_key,) = [statement for statement in statements if "kms:Decrypt" in statement["Action"]]
+
+    assert on_the_key["Resource"] == _read_from(Template.from_stack(shared), {"Fn::GetAtt": [key, "Arn"]})
+    assert {"kms:Decrypt", "kms:GenerateDataKey*"} <= set(on_the_key["Action"])
+
+
 # --- Contact flow ------------------------------------------------------------------------------
+
+def _only_action(flow: dict, text: str) -> dict:
+    """The one block that says ``text``."""
+    (action,) = [
+        action for action in flow["Actions"]
+        if action["Type"] == "MessageParticipant" and action["Parameters"].get("Text") == text
+    ]
+
+    return action
+
 
 @pytest.fixture
 def orders_flow(app) -> dict:
@@ -1180,12 +1857,79 @@ def _lex_session_attributes(template: Template) -> dict:
 @pytest.mark.parametrize("provider", ["amazon", "deepgram", "elevenlabs"])
 def test_set_voice_block_follows_the_voice_provider(app, provider):
     pattern, template = _with_voice(app, VoiceProfile(provider=provider))
-    parameters = _action(_flow(template, "Orders"), "UpdateContactTextToSpeechVoice")["Parameters"]
+    parameters = _action(_flow(template, "Orders"), "UpdateContactTextToSpeechVoice", "Set voice")["Parameters"]
 
     assert parameters["TextToSpeechVoice"] == f"$.DataTables.LangConfig.{provider}_voice"
     assert parameters["TextToSpeechEngine"] == f"$.DataTables.LangConfig.{provider}_model"
     assert ("ExternalCredentialSecretARN" in parameters) == (provider != "amazon")
     assert (pattern.voice_provider_secret is None) == (provider == "amazon")
+
+
+def _next_actions(action: dict) -> set:
+    """Every block an action can lead to: next, conditions and errors."""
+    transitions = action.get("Transitions", {})
+
+    return {
+        transitions.get("NextAction"),
+        *(branch["NextAction"] for branch in transitions.get("Conditions", [])),
+        *(branch["NextAction"] for branch in transitions.get("Errors", [])),
+    } - {None}
+
+
+@pytest.mark.parametrize("provider", ["amazon", "deepgram", "elevenlabs"])
+def test_the_error_message_is_said_with_an_amazon_voice_whoever_speaks_the_rest(app, provider):
+    """A third-party voice that fails cannot say that something failed."""
+    _, template = _with_voice(app, VoiceProfile(provider=provider))
+    flow = _flow(template, "Orders")
+
+    error_messages = [
+        action for action in flow["Actions"]
+        if action["Type"] == "MessageParticipant" and action["Parameters"]["Text"].endswith(".error_message")
+    ]
+
+    assert len(error_messages) == 2
+
+    for message in error_messages:
+        # Whatever leads to the error message is a block that sets an Amazon
+        # voice, which needs no API key...
+        leading_to_it = [action for action in flow["Actions"] if message["Identifier"] in _next_actions(action)]
+        (fallback,) = leading_to_it
+
+        assert fallback["Type"] == "UpdateContactTextToSpeechVoice"
+        assert fallback["Parameters"] == {
+            "TextToSpeechVoice": "$.DataTables.LangConfig.amazon_voice",
+            "TextToSpeechEngine": "$.DataTables.LangConfig.amazon_model",
+        }
+
+        # ...and the message is attempted also when that block fails: with a
+        # row that has no Amazon voice, the caller is no worse off than before.
+        assert _next_actions(fallback) == {message["Identifier"]}
+        assert [branch["ErrorType"] for branch in fallback["Transitions"]["Errors"]] == ["NoMatchingError"]
+
+        # The flow designer shows the block as what it is.
+        metadata = flow["Metadata"]["ActionMetadata"][fallback["Identifier"]]
+
+        assert metadata["parameters"]["TextToSpeechEngine"] == {"voiceProvider": "connect:agentic"}
+
+        # Something leads to it: the block is not left out of the flow.
+        assert any(fallback["Identifier"] in _next_actions(action) for action in flow["Actions"])
+
+
+def test_no_failed_block_of_the_flow_hangs_up_without_a_word(orders_flow):
+    """Only the error message itself may be followed by a hang-up when it fails."""
+    by_id = {action["Identifier"]: action for action in orders_flow["Actions"]}
+    spoken = {
+        identifier for identifier, action in by_id.items()
+        if action["Type"] == "MessageParticipant" and action["Parameters"]["Text"].endswith(".error_message")
+    }
+
+    for action in orders_flow["Actions"]:
+        if action["Identifier"] in spoken:
+            continue
+
+        for branch in action.get("Transitions", {}).get("Errors", []):
+            # A hang-up that is reached straight from a failed block is silent.
+            assert by_id[branch["NextAction"]]["Type"] != "DisconnectParticipant", action["Identifier"]
 
 
 def test_voice_provider_shorthand_still_selects_the_provider(app):
@@ -1372,6 +2116,41 @@ def test_voice_agent_prompt_can_leave_the_agent_free_to_say_nothing():
     assert len(added) == 1 and added[0].startswith(exception)
 
 
+def _handover_section(system: str) -> str:
+    """The part of a prompt that says what to do with a conversation another agent hands over."""
+    return system[system.index("<handover>"):system.index("</handover>") + len("</handover>")]
+
+
+def test_voice_agent_prompt_can_make_the_agent_say_who_it_is_when_it_is_handed_a_conversation():
+    """The voice does not change when one agent hands a caller to another. An
+    agent that took over went straight on with the conversation, and the
+    caller took the two for one person (heard on a call)."""
+    yaml = pytest.importorskip("yaml")
+    arguments = dict(role="You take orders.", instructions=["Take the order."])
+
+    plain = yaml.safe_load(voice_agent_prompt(**arguments))["system"]
+    introduced = yaml.safe_load(voice_agent_prompt(**arguments, introduction=" the orders team\n"))["system"]
+
+    assert "<handover>" not in plain
+
+    section = _handover_section(introduced)
+
+    # Who it is, as given.
+    assert "say hello and that they are talking to the orders team. " in section
+    # How it can tell that it has just taken over: the last message is the
+    # other agent's note about the customer (what the traces of hand-offs show).
+    assert "the latest message is not the customer speaking" in section
+    assert "written in the third person" in section
+    # Its instructions say not to greet a customer who has been greeted.
+    assert "exception to any instruction that tells you not to greet" in section
+    # After the instructions, and nothing else is different.
+    assert introduced.index("</instructions>") < introduced.index("<handover>") < introduced.index("<message_format>")
+    assert introduced.replace(section + "\n\n", "") == plain
+
+    with pytest.raises(ValueError, match="introduction is empty"):
+        voice_agent_prompt(**arguments, introduction="  ")
+
+
 def test_voice_agent_prompt_takes_instructions_as_a_ready_text():
     prompt = voice_agent_prompt(role="You take orders.", instructions="1. Ask.\n2. Confirm.\n")
 
@@ -1439,6 +2218,9 @@ def sample():
         experiences=[stacks[name].experience for name in ("CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack")],
         env=ENV,
     )
+    stacks["SignUpStack"] = SignUpStack(
+        app, "SignUpStack", shared=shared, front_door=stacks["FrontDoorStack"].experience, env=ENV,
+    )
 
     assembly = app.synth()
     templates = {name: Template.from_stack(stack) for name, stack in stacks.items()}
@@ -1453,6 +2235,8 @@ def test_sample_shared_stack_holds_only_what_is_shared(sample):
         templates["AgenticConnectStack"],
         Connect__Instance=1, Connect__PhoneNumber=1, Lex__Bot=1, Wisdom__Assistant=1, Wisdom__KnowledgeBase=1,
         Wisdom__AIAgent=0, Connect__DataTable=0, BedrockAgentCore__Gateway=0,
+        # The chargers of every account: written by one experience, read by another.
+        DynamoDB__Table=1,
     )
     assert _flow_types(templates["AgenticConnectStack"]) == ["CUSTOMER_QUEUE"]
 
@@ -1460,8 +2244,9 @@ def test_sample_shared_stack_holds_only_what_is_shared(sample):
 @pytest.mark.parametrize("stack, experience, gateways, dynamodb_tables", [
     ("CustomerSupportStack", "CustomerSupport", 0, 0),
     ("TechnicianVisitStack", "TechnicianVisit", 1, 1),
-    ("ChargerDoctorStack", "ChargerDoctor", 2, 1),
+    ("ChargerDoctorStack", "ChargerDoctor", 2, 0),
     ("FrontDoorStack", "FrontDoor", 0, 0),
+    ("SignUpStack", "SignUp", 1, 0),
 ])
 def test_sample_experience_stacks_hold_one_experience_each(sample, stack, experience, gateways, dynamodb_tables):
     _, templates = sample
@@ -1492,59 +2277,249 @@ def test_sample_experience_stacks_depend_on_the_shared_stack_and_the_front_door_
         "TechnicianVisitStack": ["AgenticConnectStack"],
         "ChargerDoctorStack": ["AgenticConnectStack"],
         "FrontDoorStack": ["AgenticConnectStack", "CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack"],
+        "SignUpStack": ["AgenticConnectStack", "FrontDoorStack"],
     }
 
 
-def test_sample_front_door_hands_callers_to_the_other_three_experiences(sample):
+def test_sample_front_door_transfers_callers_to_the_other_three_experiences(sample):
     _, templates = sample
     front_door = templates["FrontDoorStack"]
-    when = json.loads((REPO_ROOT / "assets" / "front_door" / "handoffs.json").read_text())
-
-    _, agent = _only(front_door, "AWS::Wisdom::AIAgent")
-    configuration = agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]
-    handoffs = [handoff["HandoffAgentConfiguration"] for handoff in configuration["MultiAgentConfigurations"]]
+    when = json.loads((REPO_ROOT / "assets" / "front_door" / "transfers.json").read_text())
     others = ["CustomerSupport", "TechnicianVisit", "ChargerDoctor"]
 
-    assert [handoff["Instruction"]["Instruction"] for handoff in handoffs] == [when[other] for other in others]
     assert sorted(when) == sorted(others)
 
-    for handoff, other in zip(handoffs, others):
-        binding, _ = _only(front_door, "Custom::AgentSecurityProfile", lambda name, _: f"{other}VersionProfile" in name)
+    # It only passes callers on: besides the two reserved tools it has one per experience.
+    tools = _tools(front_door)
 
-        assert handoff["AgentTarget"] == {"AIAgentId": {"Fn::GetAtt": [binding, "AgentVersion"]}}
+    assert [tool["ToolName"] for tool in tools] == ["Complete", "Escalate", *(f"TransferTo{other}" for other in others)]
+    assert [tool["Instruction"]["Instruction"] for tool in tools[2:]] == [when[other] for other in others]
 
-    # It only passes callers on: it has no tool but the two that give the contact back.
-    assert [tool["ToolName"] for tool in configuration["ToolConfigurations"]] == ["Complete", "Escalate"]
-    # One version of its own, and one of each agent it hands callers to.
-    _count(front_door, Wisdom__AIAgentVersion=4)
-    # The others' profiles on their version (3), and lent to its agent and to its version (6).
-    assert len(_bindings(front_door)) == 9
-
-
-def test_sample_front_door_is_the_one_agent_that_can_say_nothing(sample):
-    """It ends the call when another agent gives the conversation back, after
-    that agent's goodbye. The agents that talk to the caller start every
-    reply with something said."""
-    yaml = pytest.importorskip("yaml")
-    _, templates = sample
-    ends_with = {}
-
-    for stack in ("CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack", "FrontDoorStack"):
-        _, prompt = _only(templates[stack], "AWS::Wisdom::AIPrompt")
-        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
-        ends_with[stack] = yaml.safe_load(text)["messages"][-1]
-
-    opened_message = {"role": "assistant", "content": "<message>"}
-
-    assert ends_with == {
-        "CustomerSupportStack": opened_message, "TechnicianVisitStack": opened_message,
-        "ChargerDoctorStack": opened_message, "FrontDoorStack": "{{$.conversationHistory}}",
+    flow = _flow(front_door, "FrontDoor")
+    branches = {
+        condition["Condition"]["Operands"][0]: condition["NextAction"]
+        for condition in _action_by_id(flow, "Check contact attributes")["Transitions"]["Conditions"]
     }
 
-    _, prompt = _only(templates["FrontDoorStack"], "AWS::Wisdom::AIPrompt")
-    instructions = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+    for other in others:
+        assert branches[f"TransferTo{other}"] == f"Mark transfer to {other}"
+        assert _action_by_id(flow, f"Transfer to {other}")["Type"] == "TransferToFlow"
 
-    assert instructions.count("say NOTHING: emit no <message> at all in that reply") == 2
+    # Nothing of a hand-off: one version (its own), no profile lent, no other agent named.
+    _count(front_door, Wisdom__AIAgentVersion=1)
+    assert _bindings(front_door) == {}
+    assert "MultiAgentConfigurations" not in _only(front_door, "AWS::Wisdom::AIAgent")[1]["Properties"]["Configuration"][
+        "OrchestrationAIAgentConfiguration"]
+
+
+def test_sample_experiences_have_a_voice_of_their_own_and_greet_transferred_callers(sample):
+    """What tells a caller that someone else has taken the call: another
+    voice, and a sentence that says who it is."""
+    rows = {
+        experience: json.loads((REPO_ROOT / "assets" / experience / "languages.json").read_text())
+        for experience in ("front_door", "customer_support", "technician_visit", "charger_doctor", "sign_up")
+    }
+
+    for country_code in ("+34", "+1"):
+        voices = [row[country_code]["amazon_voice"] for row in rows.values()]
+
+        assert len(set(voices)) == 5, f"{country_code}: {voices}"
+
+    # Every experience a caller can be transferred to, the front door included.
+    for experience in ("customer_support", "technician_visit", "charger_doctor", "front_door"):
+        for country_code, row in rows[experience].items():
+            assert row["transfer_prompt"] and row["transfer_prompt"] != row["welcome_prompt"], (experience, country_code)
+            # It ends with a question: on a call an agent cannot speak first,
+            # so the caller has to be given something to answer.
+            assert row["transfer_prompt"].rstrip().endswith("?"), (experience, country_code)
+
+    # They reach the tables: the charger doctor's has its two transfer prompts.
+    _, templates = sample
+
+    assert sorted(_language_values(templates["ChargerDoctorStack"], "transfer_prompt")) == sorted(
+        row["transfer_prompt"] for row in rows["charger_doctor"].values()
+    )
+    # Nobody is transferred to the sign-up: its rows get the welcome prompt.
+    assert sorted(_language_values(templates["SignUpStack"], "transfer_prompt")) == sorted(
+        row["welcome_prompt"] for row in rows["sign_up"].values()
+    )
+
+
+def test_sample_agents_that_callers_are_handed_to_say_who_they_are(sample):
+    yaml = pytest.importorskip("yaml")
+    assembly, templates = sample
+    introductions = {}
+
+    for stack in ("CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack"):
+        _, prompt = _only(templates[stack], "AWS::Wisdom::AIPrompt")
+        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+        section = _handover_section(yaml.safe_load(text)["system"])
+
+        (introductions[stack],) = re.findall(r"they are talking to (.+?)\. One short sentence", section)
+
+        # Two of the three prompts are written by hand: they say it as the
+        # prompt builder does, word for word.
+        built = voice_agent_prompt(role="-", instructions="-", introduction=introductions[stack])
+
+        assert section == _handover_section(yaml.safe_load(built)["system"]), stack
+
+    # Each one is somebody else.
+    assert len(set(introductions.values())) == 3
+    assert introductions["ChargerDoctorStack"] == "the charger diagnostics team"
+
+    # The front door is the one that hands over, and synth has nothing to warn about.
+    _, prompt = _only(templates["FrontDoorStack"], "AWS::Wisdom::AIPrompt")
+
+    assert "<handover>" not in prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+    assert not [
+        message.entry.data for message in assembly.get_stack_by_name("FrontDoorStack").messages
+        if "hands callers to" in str(message.entry.data)
+    ]
+
+
+def test_sample_flows_give_their_agents_the_account_and_the_name_of_the_caller(sample):
+    """Every flow of the sample looks the caller up by their number, and its
+    agent is given the account number and the first name on the profile."""
+    _, templates = sample
+
+    for stack, experience in [
+        ("CustomerSupportStack", "CustomerSupport"), ("TechnicianVisitStack", "TechnicianVisit"),
+        ("ChargerDoctorStack", "ChargerDoctor"), ("FrontDoorStack", "FrontDoor"), ("SignUpStack", "SignUp"),
+    ]:
+        flow = _flow(templates[stack], experience)
+
+        assert _action(flow, "GetCustomerProfile")["Parameters"]["ProfileResponseData"] == ["AccountNumber", "FirstName"], stack
+        assert _action_by_id(flow, "Update session data")["Parameters"]["LambdaInvocationAttributes"] == {
+            "language_name": "$.DataTables.LangConfig.language_name",
+            "customer_address": "$.CustomerEndpoint.Address",
+            "account_number": "$.Customer.AccountNumber",
+            "customer_name": "$.Customer.FirstName",
+            "_variables": "language_name,customer_address,account_number,customer_name",
+        }, stack
+
+    # The agents that use them are told about them, and what "(none)" means.
+    for stack in ("ChargerDoctorStack", "FrontDoorStack", "SignUpStack"):
+        _, prompt = _only(templates[stack], "AWS::Wisdom::AIPrompt")
+        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+
+        assert "- account_number: {{$.Custom.account_number}}" in text and "- customer_name: {{$.Custom.customer_name}}" in text, stack
+        assert "A variable that reads (none) has no value in this conversation." in text, stack
+
+
+def _function(template: Template, logical_id_starts: str) -> tuple:
+    return _only(template, "AWS::Lambda::Function", lambda name, _: name.startswith(logical_id_starts))
+
+
+def _allowed(template: Template, role: dict) -> list:
+    """Every statement of the policies attached to a role."""
+    return [
+        statement
+        for policy in template.find_resources("AWS::IAM::Policy").values() if role in policy["Properties"]["Roles"]
+        for statement in policy["Properties"]["PolicyDocument"]["Statement"]
+    ]
+
+
+def test_sample_chargers_are_kept_by_account_in_one_table_that_two_experiences_use(sample):
+    _, templates = sample
+    shared = templates["AgenticConnectStack"]
+    table, properties = _only(shared, "AWS::DynamoDB::Table")
+
+    assert properties["Properties"]["KeySchema"] == [
+        {"AttributeName": "AccountNumber", "KeyType": "HASH"}, {"AttributeName": "ChargerId", "KeyType": "RANGE"},
+    ]
+
+    table_name = _read_from(shared, {"Ref": table})
+
+    for stack, functions in (("ChargerDoctorStack", ("FuncGetChargerStatus", "FuncRebootCharger")), ("SignUpStack", ("FuncRegisterCustomer",))):
+        for name in functions:
+            _, function = _function(templates[stack], name)
+
+            assert function["Properties"]["Environment"]["Variables"]["TABLE_NAME"] == table_name, name
+
+            actions = {
+                action
+                for statement in _allowed(templates[stack], {"Ref": function["Properties"]["Role"]["Fn::GetAtt"][0]})
+                for action in ([statement["Action"]] if isinstance(statement["Action"], str) else statement["Action"])
+            }
+
+            assert {"dynamodb:Query", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"} <= actions, name
+
+
+def test_sample_sign_up_registers_the_caller_and_passes_them_to_the_front_door(sample):
+    _, templates = sample
+    sign_up, shared = templates["SignUpStack"], templates["AgenticConnectStack"]
+
+    # One tool of its own, and the tool that transfers the caller once they are registered.
+    tools = _tools(sign_up)
+
+    assert [tool["ToolName"] for tool in tools if tool["ToolType"] == "RETURN_TO_CONTROL"] == ["Complete", "Escalate", "TransferToFrontDoor"]
+    assert len([tool for tool in tools if tool["ToolType"] == "MODEL_CONTEXT_PROTOCOL"]) == 1
+    assert _action_by_id(_flow(sign_up, "SignUp"), "Transfer to FrontDoor")["Type"] == "TransferToFlow"
+
+    # The tool works on the customer profiles of the instance, with its key.
+    _, function = _function(sign_up, "FuncRegisterCustomer")
+    domain = _only(shared, "AWS::CustomerProfiles::Domain")[1]["Properties"]["DomainName"]
+    statements = _allowed(sign_up, {"Ref": function["Properties"]["Role"]["Fn::GetAtt"][0]})
+
+    assert "amazon-connect-" in json.dumps(function["Properties"]["Environment"]["Variables"]["DOMAIN_NAME"])
+    assert "-domain" in json.dumps(domain)
+
+    (on_profiles,) = [statement for statement in statements if "profile:CreateProfile" in statement["Action"]]
+
+    assert on_profiles["Action"] == ["profile:SearchProfiles", "profile:CreateProfile", "profile:UpdateProfile"]
+    assert ":domains/" in json.dumps(on_profiles["Resource"]) and on_profiles["Resource"] != "*"
+    assert [statement for statement in statements if "kms:Decrypt" in statement["Action"]]
+
+    # Nothing about it changes the front door, which is deployed before it.
+    assert "SignUp" not in json.dumps(templates["FrontDoorStack"].to_json())
+
+    # What the caller is told is what the agent was told they were told.
+    _, prompt = _only(sign_up, "AWS::Wisdom::AIPrompt")
+    text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+    rows = json.loads((REPO_ROOT / "assets" / "sign_up" / "languages.json").read_text())
+
+    assert "asked for their first and last name" in text
+    assert "nombre" in rows["+34"]["welcome_prompt"] and "name" in rows["+1"]["welcome_prompt"]
+
+
+def test_sample_agents_are_told_what_their_tools_take_by_the_schema_files(sample):
+    _, templates = sample
+
+    for stack, folder, files in (
+            ("ChargerDoctorStack", "charger_doctor", ("get_charger_status_tool_schema.json", "reboot_charger_tool_schema.json")),
+            ("TechnicianVisitStack", "technician_visit", ("tool_schema.json",)),
+            ("SignUpStack", "sign_up", ("register_customer_tool_schema.json",)),
+    ):
+        on_the_agent = {
+            json.dumps(tool["InputSchema"], sort_keys=True): tool["Description"]
+            for tool in _tools(templates[stack]) if tool["ToolType"] == "MODEL_CONTEXT_PROTOCOL" and "InputSchema" in tool
+        }
+        in_the_files = {}
+
+        for file in files:
+            (definition,) = json.loads((REPO_ROOT / "assets" / folder / file).read_text())
+            in_the_files[json.dumps(definition["inputSchema"], sort_keys=True)] = definition["description"]
+
+        assert on_the_agent == in_the_files, stack
+
+
+def test_sample_charger_doctor_reads_the_chargers_of_the_callers_account(sample):
+    _, templates = sample
+    _, prompt = _only(templates["ChargerDoctorStack"], "AWS::Wisdom::AIPrompt")
+    text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+
+    # Its tools take the account, which the flow found, and never the phone number.
+    for schema, required in (("get_charger_status_tool_schema.json", ["account_number"]),
+                             ("reboot_charger_tool_schema.json", ["account_number", "charger_id", "confirmed"])):
+        (tool,) = json.loads((REPO_ROOT / "assets" / "charger_doctor" / schema).read_text())
+
+        assert tool["inputSchema"]["required"] == required and set(tool["inputSchema"]["properties"]) == set(required)
+        assert tool["name"] in text
+
+    assert text.count("account_number: <account_number> variable value") == 2
+    assert "customer_address: <customer_address>" not in text
+    # A caller without an account is told so.
+    assert "NO_ACCOUNT" in text
 
 
 def test_sample_agents_answer_sooner_than_the_pattern_does_by_default(sample):
@@ -1593,14 +2568,14 @@ def test_sample_grants_permissions_on_every_resource_only_where_it_has_to(sample
         if statement.get("Resource") == "*"
     }
 
-    experiences = ["CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack", "FrontDoorStack"]
+    experiences = ["CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack", "FrontDoorStack", "SignUpStack"]
 
     assert wildcards == {
         # Connect refuses to attach a security profile to an agent unless this
         # permission is held on every resource (seen in a deployment).
         *[(stack, '"wisdom:GetAIAgent"') for stack in experiences],
         # The form that has been through a deployment; narrowing it has not.
-        ("FrontDoorStack",
+        ("SignUpStack",
          '["connect:AssociatePhoneNumberContactFlow", "connect:DisassociatePhoneNumberContactFlow"]'),
         # Speech synthesis has no resource to name.
         ("AgenticConnectStack", '"polly:SynthesizeSpeech"'),
@@ -1621,9 +2596,10 @@ def test_a_failed_association_can_be_rolled_back(sample):
         assert deletes and all("ignoreErrorCodesMatching" in delete for delete in deletes)
 
 
-def test_sample_phone_number_is_answered_by_the_front_door(sample):
-    """One number reaches every experience: the front door answers it and
-    hands the caller to the experience that deals with what they need."""
+def test_sample_phone_number_is_answered_by_sign_up_which_leaves_customers_to_the_front_door(sample):
+    """One number for everyone. A caller who has an account is handed to the
+    front door before a word is said, and from there to the experience that
+    deals with what they need. Anyone else is registered first."""
     _, templates = sample
 
     answering = [
@@ -1631,15 +2607,34 @@ def test_sample_phone_number_is_answered_by_the_front_door(sample):
         if "associatePhoneNumberContactFlow" in json.dumps(template.to_json())
     ]
 
-    assert answering == ["FrontDoorStack"]
+    assert answering == ["SignUpStack"]
 
-    front_door = templates["FrontDoorStack"]
-    flow, _ = _only(front_door, "AWS::Connect::ContactFlow")
+    sign_up = templates["SignUpStack"]
+    flow_id, _ = _only(sign_up, "AWS::Connect::ContactFlow")
     _, association = _only(
-        front_door, "Custom::AWS", lambda _, resource: "associatePhoneNumberContactFlow" in json.dumps(resource["Properties"]),
+        sign_up, "Custom::AWS", lambda _, resource: "associatePhoneNumberContactFlow" in json.dumps(resource["Properties"]),
     )
 
-    assert json.dumps({"Fn::GetAtt": [flow, "ContactFlowArn"]}) in json.dumps(association["Properties"]["Create"])
+    assert json.dumps({"Fn::GetAtt": [flow_id, "ContactFlowArn"]}) in json.dumps(association["Properties"]["Create"])
+
+    # A customer is a caller whose profile has an account number.
+    flow = _flow(sign_up, "SignUp")
+    check = _action_by_id(flow, "Check known caller")
+
+    assert _action_by_id(flow, flow["StartAction"])["Transitions"]["NextAction"] == "Get profile"
+    assert check["Parameters"] == {"ComparisonValue": "$.Customer.AccountNumber"}
+    assert check["Transitions"]["Conditions"][0]["NextAction"] == "Send known caller to FrontDoor"
+    assert _action_by_id(flow, "Send known caller to FrontDoor")["Type"] == "TransferToFlow"
+
+    # The flow they are handed to is the front door's, which is as it was.
+    front_door = templates["FrontDoorStack"]
+    front_door_flow = _read_from(front_door, {"Fn::GetAtt": [_only(front_door, "AWS::Connect::ContactFlow")[0], "ContactFlowArn"]})
+
+    # Read for the hand-over of known callers and for the transfer after
+    # signing up, each by the block and by what the flow designer shows.
+    assert _flow_references(sign_up, "SignUp").count(front_door_flow) == 4
+    assert "associatePhoneNumberContactFlow" not in json.dumps(front_door.to_json())
+    assert "Check known caller" not in json.dumps(_flow(front_door, "FrontDoor"))
 
 
 def test_sample_agents_search_the_shared_support_articles(sample):
@@ -1655,16 +2650,78 @@ def test_sample_agents_search_the_shared_support_articles(sample):
         assert ("aws_service__qconnect_Retrieve" in [tool.get("ToolId") for tool in tools]) == searches
 
 
+def test_sample_prompts_suit_the_model_the_sample_runs_on(sample):
+    """Every agent of the sample runs on one model, Claude Haiku 5.5. Connect
+    does not save a prompt for it that ends with the opening of a message.
+    And the model declines a prompt that asks for reasoning written out in
+    tags: the agent then answers with an error (Connect guide, "Remove
+    reasoning instructions for specific models")."""
+    _, templates = sample
+
+    assert AGENT_MODEL_ID == "us.anthropic.claude-haiku-5-5"
+
+    for stack in ["CustomerSupportStack", "ChargerDoctorStack", "TechnicianVisitStack", "FrontDoorStack", "SignUpStack"]:
+        (prompt,) = templates[stack].find_resources("AWS::Wisdom::AIPrompt").values()
+        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+
+        assert prompt["Properties"]["ModelId"] == AGENT_MODEL_ID, stack
+        # Connect does not save a prompt for this model that ends with the
+        # opening of a message (a deployment of the sample failed on it).
+        assert text.rstrip().endswith('- "{{$.conversationHistory}}"'), f"{stack}: the prompt ends with an assistant message"
+        assert not re.search(r"<\s*/?\s*(thinking|reasoning|scratchpad)\b", text, re.IGNORECASE), f"{stack}: the prompt asks for reasoning in tags"
+
+
+LAST_WORDS = "Never end a conversation without a word."
+
+
+def test_voice_agent_prompt_tells_the_agent_to_speak_before_it_ends_the_conversation():
+    """Nothing is heard after a tool that gives the contact back. A prompt
+    that ends with the opening of a message makes every reply start with
+    something said; a model that does not take such a prompt ended a call on
+    the customer's "no, nothing else" without a goodbye (heard on a call)."""
+    yaml = pytest.importorskip("yaml")
+    arguments = dict(role="You take orders.", instructions=["Take the order."])
+
+    for prompt in (voice_agent_prompt(**arguments), voice_agent_prompt(**arguments, message_prefill=False)):
+        system = yaml.safe_load(prompt)["system"]
+        (rule,) = [line for line in system.splitlines() if line.endswith(LAST_WORDS)]
+
+        assert rule.startswith("Last words before a tool that ends your part of the conversation")
+        assert '"Complete"' in rule and '"Escalate"' in rule and "transfers the customer" in rule
+        assert "In that same reply, first emit one short <message>" in rule
+        assert system.index("<message_format>") < system.index(rule) < system.index("</message_format>")
+        # Also before an action: a restart the customer had just agreed to
+        # ran in silence when the example only spoke of checking.
+        assert 'or "I will do that now." when the customer has just agreed to something' in system
+
+
+def test_every_sample_agent_is_told_to_speak_before_it_ends_the_conversation(sample):
+    """The prompts written by hand too."""
+    _, templates = sample
+
+    for stack in ["CustomerSupportStack", "ChargerDoctorStack", "TechnicianVisitStack", "FrontDoorStack", "SignUpStack"]:
+        (prompt,) = templates[stack].find_resources("AWS::Wisdom::AIPrompt").values()
+        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+
+        assert text.count(LAST_WORDS) == 1, stack
+        # No rule that ends the call on a question: "confirm there is nothing
+        # else" was read as asking, and the customer's "no" was then answered
+        # with the tool alone.
+        assert "confirm there is nothing else you can help with and use" not in text, stack
+
+
 def test_sample_prompts_name_the_two_tools_that_give_the_contact_back_as_the_agent_has_them(sample):
     _, templates = sample
 
-    for stack in ["CustomerSupportStack", "ChargerDoctorStack", "TechnicianVisitStack", "FrontDoorStack"]:
+    for stack in ["CustomerSupportStack", "ChargerDoctorStack", "TechnicianVisitStack", "FrontDoorStack", "SignUpStack"]:
         (agent,) = templates[stack].find_resources("AWS::Wisdom::AIAgent").values()
         (prompt,) = templates[stack].find_resources("AWS::Wisdom::AIPrompt").values()
         tools = agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]
         text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
 
-        for tool in [tool["ToolName"] for tool in tools if tool["ToolType"] == "RETURN_TO_CONTROL"]:
+        assert {"Complete", "Escalate"} <= {tool["ToolName"] for tool in tools if tool["ToolType"] == "RETURN_TO_CONTROL"}
+
+        for tool in ("Complete", "Escalate"):
             assert f'"{tool}"' in text, f"{stack}: the prompt never tells the agent to use {tool}"
             # The tools used to be "COMPLETE" and "ESCALATE": a prompt that still said
             # so would name a tool the agent does not have.

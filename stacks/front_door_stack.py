@@ -1,11 +1,16 @@
-"""Front door: answers the phone number and hands each caller to the
-experience that deals with what they need.
+"""Front door: finds out what a customer needs and transfers them to the
+experience that deals with it.
 
-Its agent has no tools and no documents of its own. It listens to what the
-caller wants and passes the conversation to the agent of another experience,
-which talks to the caller from then on and gives the conversation back when
-it is done. When to pass a caller to which experience is written in
-``assets/front_door/handoffs.json``, one text per experience.
+The phone number is answered by the sign-up experience, whose flow hands
+every caller who has an account straight to this one (see
+``sign_up_stack.py``). So this is what a customer hears when they call.
+
+Its agent has no documents and no tools of its own, only one tool for each
+experience it can transfer a caller to. It listens to what the caller wants
+and transfers them. The other experience takes the call from there: the
+caller hears its voice and talks to its agent, which knows what was said.
+When to transfer a caller to which experience is written in
+``assets/front_door/transfers.json``, one text per experience.
 
 Call the number, or try it from the terminal:
 python scripts/try_agent.py --contact last --experience FrontDoor "Mi cargador muestra un error"
@@ -16,10 +21,10 @@ from typing import Sequence
 from aws_cdk import Stack
 from constructs import Construct
 
-from connect_pattern import Experience, Handoff
+from connect_pattern import Experience, Transfer
 from connect_pattern.prompts import voice_agent_prompt
 
-from .common import AGENT_MODEL_ID, ASSETS_PATH, TIME_ZONE, read_json
+from .common import AGENT_MODEL_ID, ASSETS_PATH, SESSION_DATA, SESSION_VARIABLES, TIME_ZONE, read_json
 from .shared_stack import SharedStack
 
 CONTENT_PATH = ASSETS_PATH / "front_door"
@@ -35,11 +40,11 @@ class FrontDoorStack(Stack):
             experiences: Sequence[Experience],
             **kwargs,
     ):
-        """``experiences`` are the ones callers are handed to. Each needs its
-        text in ``handoffs.json``, under its name."""
+        """``experiences`` are the ones callers are transferred to. Each needs
+        its text in ``transfers.json``, under its name."""
         super().__init__(scope, construct_id, **kwargs)
 
-        when = read_json(CONTENT_PATH / "handoffs.json")
+        when = read_json(CONTENT_PATH / "transfers.json")
 
         self.experience = Experience(
             self, "FrontDoor",
@@ -47,14 +52,11 @@ class FrontDoorStack(Stack):
             prompt=voice_agent_prompt(
                 role=(CONTENT_PATH / "role.txt").read_text(),
                 instructions=(CONTENT_PATH / "instructions.txt").read_text(),
-                # When another agent gives the conversation back, the goodbye
-                # has been said: this agent must be able to end the call
-                # without adding a word.
-                message_prefill=False,
+                session_variables=SESSION_VARIABLES,
             ),
             model_id=AGENT_MODEL_ID,
             languages=read_json(CONTENT_PATH / "languages.json"),
             time_zone=TIME_ZONE,
-            phone_number=shared.connect_pattern.phone_number,
-            handoffs=[Handoff(experience, when=when[experience.name]) for experience in experiences],
+            session_data=SESSION_DATA,
+            transfers=[Transfer(experience, when=when[experience.name]) for experience in experiences],
         )

@@ -29,6 +29,13 @@ SUPPORTED_VOICE_PROVIDERS = get_args(VoiceProviderName)
 # Providers that are called with an API key kept in Secrets Manager.
 THIRD_PARTY_VOICE_PROVIDERS = ("deepgram", "elevenlabs")
 
+# The provider that says a flow's error message, whoever speaks the rest of the
+# call: the one that needs no API key and no service outside AWS. When a
+# third-party voice fails (a missing or wrong key, a model the provider
+# refuses), an error message in that same voice fails too, and the caller
+# hears silence and then the line going dead.
+FALLBACK_VOICE_PROVIDER = "amazon"
+
 # Name of the Data Table query the flow template runs to load the language row.
 LANG_CONFIG_QUERY = "LangConfig"
 

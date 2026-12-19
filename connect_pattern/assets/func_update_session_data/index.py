@@ -10,6 +10,9 @@ Every key/value pair sent in the Invoke Lambda block becomes a Custom
 session variable, so each contact flow declares its own schema independently
 — one Lambda serves any number of flows.
 
+A flow can also send ``_variables``: the names of all its variables, separated
+by commas. Each of them is then set, also when the flow sent no value for it.
+
 Environment variables
 ---------------------
 NAMESPACE (optional, default: "Custom")
@@ -34,6 +37,24 @@ _connect = boto3.client("connect")
 _qconnect = boto3.client("qconnect")
 
 _NAMESPACE: str = os.environ.get("NAMESPACE", "Custom")
+
+# What a variable is set to when the flow had nothing for it: a profile field
+# of a caller who has no profile, for instance. A session variable cannot be
+# empty, and every variable a prompt names has to be set, so that the agent
+# reads "(none)" and not the name of a variable. The prompt builder tells the
+# agent what it means (connect_pattern/prompts.py).
+NO_VALUE = "(none)"
+
+# Not a variable: the names of the variables the flow sets.
+_VARIABLES = "_variables"
+
+
+def _value(raw: Any) -> str:
+    """What the flow passed for a variable, as the session takes it. A
+    reference the flow could not resolve arrives empty."""
+    text = "" if raw is None else str(raw).strip()
+
+    return NO_VALUE if not text or text.startswith("$.") else text
 
 # Session ARN format:
 #   arn:aws:wisdom:<region>:<account>:session/<assistant-id>/<session-id>
@@ -77,7 +98,11 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, str]:
     contact_data = event["Details"]["ContactData"]
     instance_arn = contact_data["InstanceARN"]
     contact_id = contact_data["ContactId"]
-    parameters = event["Details"].get("Parameters") or {}
+    parameters = dict(event["Details"].get("Parameters") or {})
+
+    # Every variable the flow names, and then what it passed for each.
+    names = [name.strip() for name in str(parameters.pop(_VARIABLES, "") or "").split(",") if name.strip()]
+    parameters = {**dict.fromkeys(names), **parameters}
 
     if not parameters:
         logger.info("No parameters supplied; nothing to set.")
@@ -87,7 +112,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, str]:
         assistant_id, session_id = _get_session_ids(instance_arn, contact_id)
 
         data = [
-            {"key": k, "value": {"stringValue": str(v)}}
+            {"key": k, "value": {"stringValue": _value(v)}}
             for k, v in parameters.items()
         ]
 

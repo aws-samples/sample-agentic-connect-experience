@@ -13,6 +13,7 @@
     "amazon_model": "connect:agentic",
 
     "welcome_prompt": "Gracias por llamar. ¿En qué podemos ayudarle?",
+    "transfer_prompt": "Ya tiene su cuenta. ¿En qué podemos ayudarle hoy?",
     "error_message": "Estamos experimentando un problema técnico. Le devolveremos la llamada en breve — disculpe las molestias."
   },
   "+1": {
@@ -29,6 +30,7 @@
     "amazon_model": "connect:agentic",
 
     "welcome_prompt": "Thank you for calling. How can we help you?",
+    "transfer_prompt": "Your account is ready. How can we help you today?",
     "error_message": "We're currently experiencing a technical issue. We'll call you back shortly — apologies for the inconvenience."
   }
 }

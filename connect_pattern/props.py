@@ -6,12 +6,13 @@ and its nested classes, so one value describes a whole experience.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
 
 from aws_cdk import (
     SecretValue,
-    aws_bedrockagentcore as agentcore,
     aws_connect as connect,
     aws_customerprofiles as profiles,
     aws_lambda as _lambda,
@@ -160,12 +161,38 @@ class ConnectPatternProps:
     class McpTool:
         """A Lambda function exposed to an agent as an MCP tool.
 
-        ``name`` must match the tool name declared in ``schema``.
+        ``schema`` is the path of the JSON file that describes the tool, in
+        the form an AgentCore gateway takes: a list with the definition of
+        the tool (``name``, ``description``, ``inputSchema`` and, if you
+        like, ``outputSchema``). ``name`` is the name of the tool in it.
+
+        The file is given to the gateway, and its description and input
+        schema are also written into the agent. An agent keeps its own copy
+        of what a tool takes; this way the copy is the file's, and changes
+        when the file does.
         """
 
         function: _lambda.Function
-        schema: agentcore.ToolSchema
+        schema: Union[str, Path]
         name: str
+        # The definition of the tool, read from ``schema``.
+        definition: Dict[str, Any] = field(init=False, repr=False)
+
+        def __post_init__(self):
+            definitions = json.loads(Path(self.schema).read_text())
+            named = [
+                definition for definition in (definitions if isinstance(definitions, list) else [definitions])
+                if definition.get("name") == self.name
+            ]
+
+            if len(named) != 1:
+                raise ValueError(f"The tool schema '{self.schema}' describes {len(named)} tools called '{self.name}'.")
+
+            (self.definition,) = named
+
+            for key in ("description", "inputSchema"):
+                if not self.definition.get(key):
+                    raise ValueError(f"The tool schema '{self.schema}' gives '{self.name}' no {key}.")
 
     @dataclass
     class Agent:

@@ -1,5 +1,0 @@
-{
-  "ChargerDoctor": "Transfer the customer to this agent when their charger shows an error, does not charge, is offline or behaves in an unexpected way. The agent reads what the charger reports, explains the problem and can restart the charger. Do not use it for questions about how to install or use the product, or for technician visits.",
-  "TechnicianVisit": "Transfer the customer to this agent when they want to arrange, change or decline a technician visit, or say when they are available for one. The agent records their availability. Do not use it for anything else.",
-  "CustomerSupport": "Transfer the customer to this agent for any other question about the product: installation, connectivity, the app, charging, their account. The agent answers from the support articles."
-}

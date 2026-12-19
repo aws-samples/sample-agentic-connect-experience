@@ -9,7 +9,10 @@ import pytest
 
 from conftest import REPO_ROOT
 
-STACKS = ["AgenticConnectStack", "CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack", "FrontDoorStack"]
+STACKS = [
+    "AgenticConnectStack", "CustomerSupportStack", "TechnicianVisitStack", "ChargerDoctorStack", "FrontDoorStack",
+    "SignUpStack",
+]
 
 
 @pytest.fixture(scope="module")

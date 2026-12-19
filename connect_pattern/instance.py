@@ -4,7 +4,7 @@ serves it, the admin user, and the lookup of what every instance comes with
 (profiles, prompts)."""
 
 from dataclasses import dataclass
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 from aws_cdk import (
     CfnParameter,
@@ -90,9 +90,10 @@ def create_customer_profiles_domain(
         scope: Construct,
         instance: ConnectInstance,
         props: ConnectPatternProps.Instance,
-) -> profiles.CfnDomain:
+) -> Tuple[profiles.CfnDomain, kms.Key]:
     """Create the Customer Profiles domain and link it to the instance, so the
-    flow's "Get profile" block can look the caller up."""
+    flow's "Get profile" block can look the caller up. Returns the domain and
+    the key its profiles are encrypted with."""
     domain_name = f"amazon-connect-{instance.instance_alias}-domain"
 
     key = kms.Key(
@@ -120,7 +121,7 @@ def create_customer_profiles_domain(
     integration.node.add_dependency(domain)
     depend_on_instance(instance, domain)
 
-    return domain
+    return domain, key
 
 
 def claim_phone_number(

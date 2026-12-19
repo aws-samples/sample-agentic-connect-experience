@@ -603,6 +603,243 @@ def test_the_trace_of_a_handed_over_conversation_is_read_until_it_stops_growing(
     assert written["latest/assistance"]["answered_by"] == [FRONT, ORDERS, FRONT]
 
 
+# --- A caller who is transferred to another experience ---------------------------------------
+
+RETURNS = AGENT.replace(AGENT_ID, "99999999-9999-9999-9999-999999999999")
+
+
+def _gives_back(tool, reason="The customer wants to return a pizza."):
+    """The reply that ends an agent's part of a conversation, as the service
+    sends it (the shape of a real one): the tool and what was passed with it
+    are session data, which the Lex bot hands to the contact flow."""
+    # The real one has the type END_TEXT, which the API model of boto3 does not list.
+    reply = _reply("...", status="CLOSED", token=None)
+    reply["conversationState"]["reason"] = "SUCCESS"
+    reply["conversationSessionData"] = [
+        {"key": "Tool", "value": {"stringValue": tool}},
+        {"key": "ToolUseId", "value": {"stringValue": "tooluse_1"}},
+        {"key": "ToolInput", "value": {"stringValue": json.dumps({"reason": reason})}},
+        {"key": "reason", "value": {"stringValue": reason}},
+    ]
+
+    return reply
+
+
+def test_a_transfer_is_followed_to_the_agent_of_the_other_experience(script, tmp_path, capsys):
+    """On a call the flow sends the caller to the other experience's flow,
+    whose agent is then told what the caller says next, in the same session."""
+    replies = [
+        _reply("I am passing you to the returns team."), _gives_back("TransferToReturns"),
+        _reply("Which pizza was it?", status="READY", token=None),
+        _reply("It is on its way back.", status="READY", token=None),
+    ]
+
+    calls, written = _try(script, tmp_path, _qconnect_answers(replies), "I got the wrong pizza", "Yes, please", "The margherita")
+    sent = [(parameters["aiAgentId"], parameters["sessionId"]) for method, parameters in calls if method == "send_message"]
+
+    assert sent == [(f"{AGENT}:$LATEST", SESSION_ID), (f"{RETURNS}:$LATEST", SESSION_ID), (f"{RETURNS}:$LATEST", SESSION_ID)]
+    assert len([method for method, _ in calls if method == "create_session"]) == 1
+
+    run = written["latest/assistance"]
+
+    assert run["said"] == ["I got the wrong pizza", "Yes, please", "The margherita"] and run["not_said"] == []
+    assert run["transfers"] == [["TransferToReturns", "ReturnsAgent-0a1b2c3d"]]
+
+    printed = capsys.readouterr().out
+
+    assert "agent gives the call back with TransferToReturns: The customer wants to return a pizza." in printed
+    assert "the flow transfers the caller to ReturnsAgent-0a1b2c3d, whose flow greets them" in printed
+    assert printed.index("the flow transfers the caller") < printed.index("you: Yes, please") < printed.index("agent: Which pizza was it?")
+
+
+def test_a_transfer_after_the_last_sentence_is_still_shown(script, tmp_path, capsys):
+    replies = [_reply("I am passing you to the returns team."), _gives_back("TransferToReturns")]
+
+    calls, written = _try(script, tmp_path, _qconnect_answers(replies), "I got the wrong pizza")
+    printed = capsys.readouterr().out
+
+    assert [parameters["aiAgentId"] for method, parameters in calls if method == "send_message"] == [f"{AGENT}:$LATEST"]
+    assert written["latest/assistance"]["transfers"] == [["TransferToReturns", "ReturnsAgent-0a1b2c3d"]]
+    assert "the flow transfers the caller to ReturnsAgent-0a1b2c3d" in printed and "(say one more sentence to talk to it)" in printed
+
+
+def test_a_transfer_to_an_experience_that_is_not_there_is_said(script, tmp_path, capsys):
+    """The flow would take its error branch: the tool is one it has no branch for."""
+    replies = [_reply("I am passing you on."), _gives_back("TransferToNowhere")]
+
+    calls, written = _try(script, tmp_path, _qconnect_answers(replies), "I got the wrong pizza", "Yes, please")
+    printed = capsys.readouterr().out
+
+    assert "!! no agent of an experience for the tool TransferToNowhere" in printed
+    assert written["latest/assistance"]["not_said"] == ["Yes, please"] and written["latest/assistance"]["transfers"] == []
+    assert len([method for method, _ in calls if method == "send_message"]) == 1
+
+
+def test_a_call_that_is_ended_or_escalated_is_not_a_transfer(script, tmp_path, capsys):
+    replies = [_reply("Goodbye."), _gives_back("Complete", "The customer has what they need.")]
+
+    calls, written = _try(script, tmp_path, _qconnect_answers(replies), "Thanks, that is all", "Hello?")
+    printed = capsys.readouterr().out
+
+    assert "agent gives the call back with Complete: The customer has what they need." in printed
+    assert "the flow transfers" not in printed and "not said, the conversation was over: Hello?" in printed
+    assert written["latest/assistance"]["transfers"] == []
+    # The agents are only listed to find the one that was asked for.
+    assert len([method for method, _ in calls if method == "list_ai_agents"]) == 1
+
+
+def test_transfer_tools_are_named_as_the_constructs_name_them(script):
+    from connect_pattern.agents import transfer_tool_name
+
+    session = StandInSession(connect=_connect_answers(), qconnect=_qconnect_answers([]))
+    targets = script.transfer_targets(session.client("qconnect"), ASSISTANT_ID)
+
+    # The agents of the deployment's experiences, by the tool that leads to
+    # them; not the agents AWS ships.
+    assert {tool: agent["name"] for tool, agent in targets.items()} == {
+        transfer_tool_name("Orders"): "OrdersAgent-0a1b2c3d", transfer_tool_name("Returns"): "ReturnsAgent-0a1b2c3d",
+    }
+    assert script.TRANSFER_TOOL_PREFIX == "TransferTo" == transfer_tool_name("")
+
+
+def test_the_tool_an_agent_gave_the_call_back_with_is_read_from_real_replies(script):
+    """Replies saved from an account (only on the machine where this was written)."""
+    from pathlib import Path
+
+    saved = Path("/sessions/gracious-pensive-goldberga5ff91/mnt/uploads/583f00c3-988a-4d54-a0f6-fcca5ff14c47-try_agent_flow_handover.json")
+
+    if not saved.exists():
+        pytest.skip("no saved replies here")
+
+    replies = json.loads(saved.read_text())["after the first agent gave the conversation back"]["replies"]
+    tool, passed = script.gave_back_with(replies[:4])
+
+    assert tool == "Escalate" and passed["reason"] == "El cliente solicita hablar con un agente humano."
+    # The agent still has the conversation after its first answer.
+    assert script.gave_back_with(replies[:2]) == (None, {})
+    assert script.gave_back_with([]) == (None, {}) and script.gave_back_with([{"error": "x"}]) == (None, {})
+
+
+# --- What the flow gives the agent -------------------------------------------------------------
+
+FLOW_GIVES = {
+    "language_name": "$.DataTables.LangConfig.language_name",
+    "customer_address": "$.CustomerEndpoint.Address",
+    "account_number": "$.Customer.AccountNumber",
+    "customer_name": "$.Customer.FirstName",
+    "plan": "$.Customer.Attributes.Plan",
+}
+ANA = {"ProfileId": "p-1", "PhoneNumber": "+34600000001", "FirstName": "Ana", "AccountNumber": "40123456", "Attributes": {"Plan": "home"}}
+
+
+def _with_flows(script, tmp_path, replies, searches, *arguments, flows=("Orders", "Returns")):
+    """A run in a deployment whose experiences have a contact flow that sets
+    ``FLOW_GIVES``. ``searches`` are the answers of the look-ups of the
+    caller's profile, in order (a list of profiles, or an error)."""
+    flow = {"Actions": [
+        {"Identifier": "Extract country code", "Type": "InvokeLambdaFunction", "Parameters": {
+            "LambdaInvocationAttributes": {"supported_country_codes": "+1,+34", "fallback_country_code": "+1"}}},
+        {"Identifier": "Update session data", "Type": "InvokeLambdaFunction", "Parameters": {
+            "LambdaInvocationAttributes": {**FLOW_GIVES, "_variables": ",".join(FLOW_GIVES)}}},
+    ]}
+    connect = _connect_answers()
+    connect["list_contact_flows"] = {"ContactFlowSummaryList": [
+        {"Id": f"flow-{name}", "Name": name, "ContactFlowType": "CONTACT_FLOW"} for name in flows
+    ]}
+    connect["describe_contact_flow"] = {"ContactFlow": {"Id": "flow", "Content": json.dumps(flow)}}
+    searches = list(searches)
+
+    def search(**_):
+        answer = searches.pop(0)
+
+        if isinstance(answer, Exception):
+            raise answer
+
+        return {"Items": answer}
+
+    session = StandInSession(**{"connect": connect, "qconnect": _qconnect_answers(replies), "customer-profiles": {"search_profiles": search}})
+    output = tmp_path / "try_agent.json"
+    script.try_agent(script.parse_arguments(["--experience", "Orders", "--output", str(output), *arguments]), session=session)
+
+    given = [
+        {item["key"]: item["value"]["stringValue"] for item in parameters["data"]}
+        for method, parameters in session.client("qconnect").calls if method == "update_session_data"
+    ]
+
+    return given, session, json.loads(output.read_text())
+
+
+def test_the_agent_is_given_what_the_flow_of_its_experience_gives_it(script, tmp_path, capsys):
+    """The variables are read from the deployed flow, and a variable that
+    comes from the caller's customer profile gets what the profile of the
+    number has: a number that has signed up is a customer here as on a call."""
+    replies = [_reply("Hello Ana.", status="READY", token=None)]
+
+    given, session, _ = _with_flows(script, tmp_path, replies, [[ANA]], "--caller", "+34600000001", "Hello")
+
+    assert given == [{
+        "language_name": "Spanish", "customer_address": "+34600000001",
+        "account_number": "40123456", "customer_name": "Ana", "plan": "home",
+    }]
+
+    # One look-up, by the number, in the domain the pattern gives an instance.
+    ((_, search),) = session.client("customer-profiles").calls
+
+    assert search == {
+        "DomainName": "amazon-connect-agentic-connect-experience-0a1b2c3d-domain", "KeyName": "_phone", "Values": ["+34600000001"],
+    }
+    assert "What the flow gives the agent: language_name=Spanish, customer_address=+34600000001, account_number=40123456" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("found", [[], [ANA, dict(ANA, ProfileId="p-2")]])
+def test_a_caller_without_one_profile_has_no_account(script, tmp_path, found):
+    """No profile, or several: the flow's look-up keeps nothing, and the
+    function that sets the session data writes "(none)"."""
+    given, _, _ = _with_flows(script, tmp_path, [_reply("Hello.", status="READY", token=None)], [found], "Hello")
+
+    assert given == [{
+        "language_name": "Spanish", "customer_address": "+10000000000",
+        "account_number": "(none)", "customer_name": "(none)", "plan": "(none)",
+    }]
+
+
+def test_a_profile_that_cannot_be_read_is_said_and_the_run_goes_on(script, tmp_path, capsys):
+    refused = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not allowed"}}, "SearchProfiles")
+
+    given, _, written = _with_flows(script, tmp_path, [_reply("Hello.", status="READY", token=None)], [refused], "Hello")
+
+    assert given[0]["account_number"] == "(none)" and given[0]["customer_address"] == "+10000000000"
+    assert "the caller's customer profile could not be read" in capsys.readouterr().out
+    assert written["latest/assistance"]["said"] == ["Hello"]
+
+
+def test_an_experience_without_a_flow_gets_what_every_flow_gives(script, tmp_path):
+    given, session, _ = _with_flows(script, tmp_path, [_reply("Hello.", status="READY", token=None)], [], "Hello", flows=("Returns",))
+
+    assert given == [{"language_name": "Spanish", "customer_address": "+10000000000"}]
+    assert session.client("customer-profiles").calls == []
+
+
+def test_a_transferred_caller_is_looked_up_again_by_the_flow_they_are_transferred_to(script, tmp_path, capsys):
+    """A caller who signs up has no account when the call starts and has one
+    when the next flow looks them up."""
+    replies = [
+        _reply("You are registered."), _gives_back("TransferToReturns"),
+        _reply("How can we help you, Ana?", status="READY", token=None),
+    ]
+
+    given, session, _ = _with_flows(script, tmp_path, replies, [[], [ANA]], "--caller", "+34600000001", "I am Ana", "Hello")
+
+    assert [values["account_number"] for values in given] == ["(none)", "40123456"]
+    assert given[1]["customer_name"] == "Ana"
+
+    calls = [method for method, _ in session.client("qconnect").calls]
+
+    # Set again before the other agent is told anything.
+    assert calls.index("update_session_data", calls.index("send_message")) < len(calls) - 1 - calls[::-1].index("send_message")
+    assert "and gives its agent: language_name=Spanish, customer_address=+34600000001, account_number=40123456" in capsys.readouterr().out
+
+
 def test_one_sentence_and_what_a_contact_flow_does_are_the_defaults(script):
     """One run: every run is a conversation of its own, and a tool that changes
     something would change it once per run."""

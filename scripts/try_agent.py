@@ -3,7 +3,7 @@
 
     python scripts/try_agent.py --contact last "My charger does not connect to the internet"
     python scripts/try_agent.py --contact last --experience ChargerDoctor "My charger shows an error" "Yes, restart it"
-    python scripts/try_agent.py --contact last --experience FrontDoor "My charger shows an error" "Yes, restart it" "No, thanks"
+    python scripts/try_agent.py --contact last --experience FrontDoor "My charger shows an error" "Yes, please" "Yes, restart it" "No, thanks"
     python scripts/try_agent.py --contact last --agent SelfServiceOrchestratorChat
     python scripts/try_agent.py --contact last --forms latest,version,unqualified "..."
 
@@ -21,6 +21,22 @@ An agent can hand the conversation to another agent, which answers from then
 on and gives it back when it is done. The agents that answered are then
 listed in order, every tool is shown with the agent that called it, and
 every line that was said with the agent that said it.
+
+An agent can also transfer the caller to another experience. On a call the
+contact flow does that: the agent gives the call back with a tool named
+after the experience, and the flow sends the caller to that experience's
+flow. Here the next sentence is said to that experience's agent, in the same
+session, which is what its flow does once it has greeted the caller.
+
+The agent is given what the contact flow of its experience would give it:
+the session variables the deployed flow sets, with the values they would
+have on a call from ``--caller``. A variable the flow reads from the
+caller's customer profile gets the field of the profile that number has,
+and reads "(none)" when the number has no profile, as on a call. So a
+number that has signed up is a customer here too:
+
+    python scripts/try_agent.py --contact last --experience SignUp --caller +10000000009 "Hola" "Me llamo Ana García"
+    python scripts/try_agent.py --contact last --experience FrontDoor --caller +10000000009 "Mi cargador muestra un error" "Sí, por favor"
 
 ``--forms`` runs the same conversation under each way of naming the agent:
 
@@ -54,12 +70,13 @@ It creates a session and messages in the assistant, and nothing else.
 import argparse
 import datetime
 import json
+import re
 import sys
 import time
 import uuid
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 import diagnose_call as diagnosis
 
@@ -73,6 +90,22 @@ SESSIONS = {
     "self-service": "Connect.SelfService",
     "plain": None,
 }
+
+# How the tool that transfers a caller to an experience is named, and how the
+# agent of an experience is named (connect_pattern/agents.py and experience.py).
+TRANSFER_TOOL_PREFIX = "TransferTo"
+AGENT_NAME = re.compile(r"^(?P<experience>.+)Agent-[0-9a-f]+$")
+
+# What a flow sets as session data when it is not known: what every flow of
+# the pattern sets (connect_pattern/contact_flows.py).
+DEFAULT_SESSION_DATA = {
+    "language_name": "$.DataTables.LangConfig.language_name",
+    "customer_address": "$.CustomerEndpoint.Address",
+}
+# Where a flow finds what its look-up of the caller in Customer Profiles
+# found, and what a variable reads when the flow has no value for it.
+PROFILE_NAMESPACE = "$.Customer."
+NO_VALUE = "(none)"
 
 # How long the agent gets to finish its turn, and to write its trace.
 TURN_SECONDS = 90
@@ -139,6 +172,77 @@ def last_call(connect, instance_id, hours=24):
     sys.exit(f"No call in the last {hours} hours to put behind the session. Give --contact the ID of one.")
 
 
+def flow_session_data(connect, instance_id, experience):
+    """What the contact flow of an experience sets as session data, read from
+    the flow as it is deployed: {variable: where the flow takes it from}.
+    What every flow of the pattern sets when there is no such flow."""
+    flows = [
+        flow for flow in diagnosis.pages(
+            connect, "list_contact_flows", "ContactFlowSummaryList", InstanceId=instance_id, ContactFlowTypes=["CONTACT_FLOW"],
+        )
+        if flow.get("Name") == experience
+    ]
+
+    if not flows:
+        return dict(DEFAULT_SESSION_DATA)
+
+    content = json.loads(
+        connect.describe_contact_flow(InstanceId=instance_id, ContactFlowId=flows[0]["Id"])["ContactFlow"]["Content"]
+    )
+
+    for action in content.get("Actions", []):
+        attributes = (action.get("Parameters") or {}).get("LambdaInvocationAttributes")
+
+        # The block that calls the function that sets the session data.
+        if action.get("Type") == "InvokeLambdaFunction" and action.get("Identifier") == "Update session data" \
+                and isinstance(attributes, dict):
+            # "_variables" is not a variable: the names of the others.
+            return {name: reference for name, reference in attributes.items() if not name.startswith("_")}
+
+    return dict(DEFAULT_SESSION_DATA)
+
+
+def profile_of(session, instance, caller):
+    """The customer profile a flow finds for a number: the one profile that
+    has it. None when there is none, or several, or it cannot be read."""
+    try:
+        found = session.client("customer-profiles").search_profiles(
+            DomainName=diagnosis.customer_profiles_domain(instance), KeyName="_phone", Values=[caller],
+        ).get("Items", [])
+    except (ClientError, BotoCoreError) as error:
+        print(f"   !! the caller's customer profile could not be read: {error}")
+        return None
+
+    return found[0] if len(found) == 1 else None
+
+
+def session_values(session, instance, references, language, caller):
+    """The session data a flow would set on a call from ``caller``: the value
+    of every variable, as the function the flow calls writes them."""
+    profile, looked_up = None, False
+    values = {}
+
+    for name, reference in references.items():
+        value = None
+
+        if reference == "$.CustomerEndpoint.Address":
+            value = caller
+        elif reference.startswith("$.DataTables.") and reference.endswith(".language_name"):
+            value = language
+        elif reference.startswith(PROFILE_NAMESPACE):
+            if not looked_up:
+                profile, looked_up = profile_of(session, instance, caller), True
+
+            value = profile or {}
+
+            for part in reference[len(PROFILE_NAMESPACE):].split("."):
+                value = value.get(part) if isinstance(value, dict) else None
+
+        values[name] = str(value).strip() if value not in (None, "") and str(value).strip() else NO_VALUE
+
+    return values
+
+
 def say(qconnect, assistant_id, agent_arn, message, session_data, session_use_case=None, use_case=None, contact_arn=None):
     """Open a session, send one message, and collect what comes back.
     Returns the session ID and the replies."""
@@ -197,6 +301,40 @@ def say_next(qconnect, assistant_id, session_id, agent_arn, message, use_case=No
             break
 
     return replies
+
+
+def gave_back_with(replies):
+    """The tool with which the agent gave the conversation back to the flow,
+    and what it passed with it: (tool, {"reason": ...}). (None, {}) when the
+    agent still has the conversation.
+
+    The reply that closes a conversation carries them as session data. That
+    is what the Lex bot hands to the contact flow as session attributes."""
+    if not replies or "error" in replies[-1]:
+        return None, {}
+
+    data = {
+        item.get("key"): (item.get("value") or {}).get("stringValue")
+        for item in replies[-1].get("conversationSessionData") or []
+    }
+
+    return data.get("Tool"), data
+
+
+def transfer_targets(qconnect, assistant_id):
+    """The agent each transfer tool leads to: {tool: agent}."""
+    targets = {}
+
+    for agent in diagnosis.pages(
+            qconnect, "list_ai_agents", "aiAgentSummaries", assistantId=assistant_id, origin="CUSTOMER",
+    ):
+        named = AGENT_NAME.match(agent.get("name", ""))
+
+        if named and agent.get("type") == "ORCHESTRATION":
+            experience = re.sub(r"[^A-Za-z0-9]", "", named["experience"])
+            targets[(TRANSFER_TOOL_PREFIX + experience)[:64]] = agent
+
+    return targets
 
 
 def is_over(replies):
@@ -333,6 +471,11 @@ def print_turn(replies):
 
     if replies and "error" not in replies[-1]:
         state = replies[-1].get("conversationState") or {}
+        tool, passed = gave_back_with(replies)
+
+        if tool:
+            print(f"   agent gives the call back with {tool}: {diagnosis.short(passed.get('reason') or '', 200)}")
+
         print(f"   (conversation {state.get('status', '?')}{', ' + state['reason'] if state.get('reason') else ''})")
     elif not replies:
         print("   (no reply)")
@@ -357,7 +500,15 @@ def try_agent(arguments, session=None):
     assistant_id = diagnosis.last_part(assistants[0]["IntegrationArn"])
     agent = find_agent(qconnect, assistant_id, arguments.experience, arguments.agent)
     arns = agent_arns(qconnect, assistant_id, agent)
-    session_data = {"language_name": arguments.language, "customer_address": arguments.caller}
+
+    def given_by_the_flow_of(experience):
+        """What the flow of an experience would give its agent on this call."""
+        references = flow_session_data(connect, instance["Id"], experience) if experience else DEFAULT_SESSION_DATA
+
+        return session_values(session, instance, references, arguments.language, arguments.caller)
+
+    session_data = given_by_the_flow_of(None if arguments.agent else arguments.experience)
+    print(f"\nWhat the flow gives the agent: {', '.join(f'{name}={value}' for name, value in session_data.items())}")
     results = {}
     contact_arn = None
 
@@ -389,16 +540,51 @@ def try_agent(arguments, session=None):
 
             print_turn(replies)
             said, unsaid, every_reply = [first], [], list(replies)
+            speaking_to, transfers = arns[form], []
+
+            def transferred_to():
+                """The agent the flow would send the caller to now, if the
+                agent that was speaking gave the call back to transfer them."""
+                tool, _ = gave_back_with(replies)
+
+                if not tool or not tool.startswith(TRANSFER_TOOL_PREFIX):
+                    return None
+
+                target = transfer_targets(qconnect, assistant_id).get(tool)
+
+                if target:
+                    transfers.append((tool, target["name"]))
+                    print(f"   the flow transfers the caller to {target['name']}, whose flow greets them")
+
+                    # That flow looks the caller up again and sets its own
+                    # session data: a caller who has just signed up is known.
+                    theirs = given_by_the_flow_of(AGENT_NAME.match(target["name"])["experience"])
+
+                    if theirs != session_data:
+                        print(f"   and gives its agent: {', '.join(f'{name}={value}' for name, value in theirs.items())}")
+
+                    qconnect.update_session_data(
+                        assistantId=assistant_id, sessionId=session_id, namespace="Custom",
+                        data=[{"key": key, "value": {"stringValue": value}} for key, value in theirs.items()],
+                    )
+                else:
+                    print(f"   !! no agent of an experience for the tool {tool}: the flow would fail here")
+
+                return target
 
             for message in rest:
-                if is_over(replies):
+                target = transferred_to()
+
+                if target:
+                    speaking_to = agent_arns(qconnect, assistant_id, target)["latest"]
+                elif is_over(replies):
                     unsaid.append(message)
                     continue
 
                 print(f"   you: {message}")
 
                 try:
-                    replies = say_next(qconnect, assistant_id, session_id, arns[form], message, arguments.use_case)
+                    replies = say_next(qconnect, assistant_id, session_id, speaking_to, message, arguments.use_case)
                 except ClientError as error:
                     print(f"   !! it could not be said: {error}")
                     replies = [{"error": str(error)}]
@@ -409,13 +595,18 @@ def try_agent(arguments, session=None):
                 print_turn(replies)
                 every_reply.extend(replies)
 
+            # A transfer after the last sentence: nothing more to say to the
+            # other agent, but that the caller is sent on is worth seeing.
+            if not unsaid and transferred_to():
+                print("   (say one more sentence to talk to it)")
+
             for message in unsaid:
                 print(f"   not said, the conversation was over: {message}")
 
             spans = read_trace(qconnect, assistant_id, session_id, turns=len(said))
             steps, agents, lines = tool_steps(spans), who_answered(spans), lines_said(every_reply, spans)
             results[run] = {
-                "session": session_id, "said": said, "not_said": unsaid,
+                "session": session_id, "said": said, "not_said": unsaid, "transfers": transfers,
                 "replies": every_reply, "answered_by": agents, "said_by": lines, "tools": steps, "spans": spans,
             }
 

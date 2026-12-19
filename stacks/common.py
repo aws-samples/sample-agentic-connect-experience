@@ -5,14 +5,35 @@ from pathlib import Path
 
 from aws_cdk import aws_lambda as _lambda
 
+from connect_pattern.contact_flows import DEFAULT_SESSION_DATA
+
 # One folder of content per experience: prompt, language rows, tools, documents.
 ASSETS_PATH = Path(__file__).parent.parent / "assets"
 
-AGENT_MODEL_ID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+# The model every agent of the sample runs on: a small, fast one, because on
+# a call the caller waits for every answer. Two things about it:
+# - Connect does not save a prompt for it that ends with the opening of a
+#   spoken message, as the prompts of the sample do. ``Experience`` leaves
+#   that ending out for such a model.
+# - A prompt must not ask it for reasoning written out in tags such as
+#   <thinking>: the model declines, and the agent answers with an error.
+AGENT_MODEL_ID = "us.anthropic.claude-haiku-5-5"
 TIME_ZONE = "Europe/Madrid"
 
 LAMBDA_RUNTIME = _lambda.Runtime.PYTHON_3_14
 LAMBDA_ARCHITECTURE = _lambda.Architecture.ARM_64
+
+# What the flows of the sample give their agents as {{$.Custom.<name>}}
+# variables: what every flow of the pattern gives (the caller's language and
+# number), and two fields of the customer profile the flow finds for the
+# caller's number. A caller who has not signed up has neither: the variables
+# then read "(none)".
+SESSION_DATA = {
+    **DEFAULT_SESSION_DATA,
+    "account_number": "$.Customer.AccountNumber",
+    "customer_name": "$.Customer.FirstName",
+}
+SESSION_VARIABLES = tuple(SESSION_DATA)
 
 
 def read_json(path: Path) -> dict:

@@ -71,8 +71,8 @@
       },
       "Disconnect 2": {
         "position": {
-          "x": 1723.2,
-          "y": 1480.8
+          "x": 2014.4,
+          "y": 1551.2
         },
         "isFriendlyName": true
       },
@@ -171,10 +171,51 @@
         "lexV2BotAliasName": "Prod",
         "conditionMetadata": []
       },
-      "Play error message 2": {
+      "Set fallback voice 2": {
         "position": {
           "x": 1432,
           "y": 1410.4
+        },
+        "isFriendlyName": true,
+        "parameters": "${FALLBACK_TTS_PARAMETERS}",
+        "overrideConsoleVoice": true
+      },
+      "Play error message 2": {
+        "position": {
+          "x": 1723.2,
+          "y": 1480.8
+        },
+        "isFriendlyName": true,
+        "parameters": {
+          "Text": {
+            "useDynamic": true
+          }
+        },
+        "useDynamic": true
+      },
+      "Check transfer": {
+        "position": {
+          "x": -8.8,
+          "y": 860
+        },
+        "isFriendlyName": true,
+        "conditions": [],
+        "conditionMetadata": [
+          {
+            "id": "5f1b0c4e-7d2a-4e8b-9a63-2c1d4f6e8a90",
+            "operator": {
+              "name": "Equals",
+              "value": "Equals",
+              "shortDisplay": "="
+            },
+            "value": "true"
+          }
+        ]
+      },
+      "Play transfer prompt": {
+        "position": {
+          "x": 281.6,
+          "y": 1180
         },
         "isFriendlyName": true,
         "parameters": {
@@ -249,8 +290,8 @@
       },
       "Disconnect": {
         "position": {
-          "x": 2396.8,
-          "y": 764.8
+          "x": 2662.4,
+          "y": 835.2
         },
         "isFriendlyName": true
       },
@@ -271,10 +312,19 @@
           "country_code"
         ]
       },
-      "Play error message": {
+      "Set fallback voice": {
         "position": {
           "x": 2131.2,
           "y": 694.4
+        },
+        "isFriendlyName": true,
+        "parameters": "${FALLBACK_TTS_PARAMETERS}",
+        "overrideConsoleVoice": true
+      },
+      "Play error message": {
+        "position": {
+          "x": 2396.8,
+          "y": 764.8
         },
         "isFriendlyName": true,
         "parameters": {
@@ -324,7 +374,7 @@
         "NextAction": "Set voice-dDEVhDt1gD",
         "Errors": [
           {
-            "NextAction": "Play error message",
+            "NextAction": "Set fallback voice",
             "ErrorType": "NoMatchingError"
           }
         ]
@@ -340,7 +390,7 @@
         "NextAction": "Connect assistant",
         "Errors": [
           {
-            "NextAction": "Play error message",
+            "NextAction": "Set fallback voice",
             "ErrorType": "NoMatchingError"
           }
         ]
@@ -359,7 +409,7 @@
         "NextAction": "Connect assistant-a4JCzGtCzO",
         "Errors": [
           {
-            "NextAction": "Play error message",
+            "NextAction": "Set fallback voice",
             "ErrorType": "NoMatchingError"
           }
         ]
@@ -375,7 +425,7 @@
         "NextAction": "Update session data",
         "Errors": [
           {
-            "NextAction": "Play error message",
+            "NextAction": "Set fallback voice",
             "ErrorType": "NoMatchingError"
           }
         ]
@@ -394,7 +444,7 @@
       "Identifier": "Check contact attributes",
       "Type": "Compare",
       "Transitions": {
-        "NextAction": "Play error message 2",
+        "NextAction": "Set fallback voice 2",
         "Conditions": [
           {
             "NextAction": "Disconnect 2",
@@ -417,7 +467,7 @@
         ],
         "Errors": [
           {
-            "NextAction": "Play error message 2",
+            "NextAction": "Set fallback voice 2",
             "ErrorType": "NoMatchingCondition"
           }
         ]
@@ -451,7 +501,7 @@
         "NextAction": "Transfer to queue",
         "Errors": [
           {
-            "NextAction": "Play error message 2",
+            "NextAction": "Set fallback voice 2",
             "ErrorType": "NoMatchingError"
           }
         ]
@@ -462,14 +512,14 @@
       "Identifier": "Transfer to queue",
       "Type": "TransferContactToQueue",
       "Transitions": {
-        "NextAction": "Play error message 2",
+        "NextAction": "Set fallback voice 2",
         "Errors": [
           {
-            "NextAction": "Play error message 2",
+            "NextAction": "Set fallback voice 2",
             "ErrorType": "QueueAtCapacity"
           },
           {
-            "NextAction": "Play error message 2",
+            "NextAction": "Set fallback voice 2",
             "ErrorType": "NoMatchingError"
           }
         ]
@@ -486,12 +536,26 @@
       "Identifier": "Get customer input",
       "Type": "ConnectParticipantWithLexBot",
       "Transitions": {
-        "NextAction": "Play error message 2",
+        "NextAction": "Set fallback voice 2",
         "Errors": [
           {
             "NextAction": "Check contact attributes",
             "ErrorType": "NoMatchingCondition"
           },
+          {
+            "NextAction": "Set fallback voice 2",
+            "ErrorType": "NoMatchingError"
+          }
+        ]
+      }
+    },
+    {
+      "Parameters": "${FALLBACK_VOICE_PARAMETERS}",
+      "Identifier": "Set fallback voice 2",
+      "Type": "UpdateContactTextToSpeechVoice",
+      "Transitions": {
+        "NextAction": "Play error message 2",
+        "Errors": [
           {
             "NextAction": "Play error message 2",
             "ErrorType": "NoMatchingError"
@@ -518,6 +582,50 @@
     },
     {
       "Parameters": {
+        "ComparisonValue": "$.Attributes.${TRANSFERRED_ATTRIBUTE}"
+      },
+      "Identifier": "Check transfer",
+      "Type": "Compare",
+      "Transitions": {
+        "NextAction": "c7eb84c7-93a9-474f-a8a7-3d0ac8aed859",
+        "Conditions": [
+          {
+            "NextAction": "Play transfer prompt",
+            "Condition": {
+              "Operator": "Equals",
+              "Operands": [
+                "true"
+              ]
+            }
+          }
+        ],
+        "Errors": [
+          {
+            "NextAction": "c7eb84c7-93a9-474f-a8a7-3d0ac8aed859",
+            "ErrorType": "NoMatchingCondition"
+          }
+        ]
+      }
+    },
+    {
+      "Parameters": {
+        "SkipWhenDTMFBufferEnabled": "false",
+        "Text": "$.DataTables.LangConfig.transfer_prompt"
+      },
+      "Identifier": "Play transfer prompt",
+      "Type": "MessageParticipant",
+      "Transitions": {
+        "NextAction": "Get customer input",
+        "Errors": [
+          {
+            "NextAction": "c7eb84c7-93a9-474f-a8a7-3d0ac8aed859",
+            "ErrorType": "NoMatchingError"
+          }
+        ]
+      }
+    },
+    {
+      "Parameters": {
         "SkipWhenDTMFBufferEnabled": "false",
         "Text": "$.DataTables.LangConfig.welcome_prompt"
       },
@@ -527,7 +635,7 @@
         "NextAction": "Get customer input",
         "Errors": [
           {
-            "NextAction": "Play error message 2",
+            "NextAction": "Set fallback voice 2",
             "ErrorType": "NoMatchingError"
           }
         ]
@@ -543,6 +651,7 @@
               "language_code",
               "language_name",
               "welcome_prompt",
+              "transfer_prompt",
               "error_message",
               "amazon_voice",
               "amazon_model",
@@ -566,7 +675,7 @@
         "NextAction": "Get profile",
         "Errors": [
           {
-            "NextAction": "Play error message",
+            "NextAction": "Set fallback voice",
             "ErrorType": "NoMatchingError"
           }
         ]
@@ -578,9 +687,7 @@
           "IdentifierName": "_phone",
           "IdentifierValue": "$.CustomerEndpoint.Address"
         },
-        "ProfileResponseData": [
-          "AccountNumber"
-        ]
+        "ProfileResponseData": "${PROFILE_FIELDS}"
       },
       "Identifier": "Get profile",
       "Type": "GetCustomerProfile",
@@ -588,7 +695,7 @@
         "NextAction": "Set voice",
         "Errors": [
           {
-            "NextAction": "Play error message",
+            "NextAction": "Set fallback voice",
             "ErrorType": "NoMatchingError"
           },
           {
@@ -615,10 +722,10 @@
       "Identifier": "Update session data",
       "Type": "InvokeLambdaFunction",
       "Transitions": {
-        "NextAction": "c7eb84c7-93a9-474f-a8a7-3d0ac8aed859",
+        "NextAction": "Check transfer",
         "Errors": [
           {
-            "NextAction": "Play error message",
+            "NextAction": "Set fallback voice",
             "ErrorType": "NoMatchingError"
           }
         ]
@@ -641,6 +748,20 @@
       "Type": "UpdateContactAttributes",
       "Transitions": {
         "NextAction": "Load lang config",
+        "Errors": [
+          {
+            "NextAction": "Set fallback voice",
+            "ErrorType": "NoMatchingError"
+          }
+        ]
+      }
+    },
+    {
+      "Parameters": "${FALLBACK_VOICE_PARAMETERS}",
+      "Identifier": "Set fallback voice",
+      "Type": "UpdateContactTextToSpeechVoice",
+      "Transitions": {
+        "NextAction": "Play error message",
         "Errors": [
           {
             "NextAction": "Play error message",
@@ -682,7 +803,7 @@
         "NextAction": "Set country code",
         "Errors": [
           {
-            "NextAction": "Play error message",
+            "NextAction": "Set fallback voice",
             "ErrorType": "NoMatchingError"
           }
         ]

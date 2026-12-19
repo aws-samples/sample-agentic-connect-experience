@@ -156,6 +156,11 @@ def find_instance(report, connect, alias_prefix):
     return instance
 
 
+def customer_profiles_domain(instance):
+    """How the pattern names the Customer Profiles domain of its instance."""
+    return f"amazon-connect-{instance['InstanceAlias']}-domain"
+
+
 def find_assistant(report, connect, qconnect, instance_id):
     report.section("Assistant")
 

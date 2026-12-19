@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 from aws_cdk import (
     CfnOutput,
+    Stack,
     aws_connect as connect,
+    aws_iam as iam,
     aws_secretsmanager as secretsmanager,
 )
 from constructs import Construct
@@ -55,7 +57,9 @@ class ConnectPattern(Construct):
         self.lex_bot_name = props.lex_bot.name
 
         self.instance = create_instance(self, props.instance)
-        create_customer_profiles_domain(self, self.instance, props.instance)
+        self.customer_profiles_domain, self._customer_profiles_key = create_customer_profiles_domain(
+            self, self.instance, props.instance,
+        )
 
         self.session_data_updater_func = create_session_data_updater(self, self.instance)
         self.country_code_extractor_func = create_country_code_extractor(
@@ -142,6 +146,28 @@ class ConnectPattern(Construct):
         """Secret that holds the API key of the provider that speaks.
         ``None`` when the provider is Amazon."""
         return self._voice_provider_secrets.get(self.voice_provider)
+
+    @property
+    def customer_profiles_domain_name(self) -> str:
+        """The name of the Customer Profiles domain of the instance: where the
+        flows look callers up, and what a tool that reads or writes customer
+        profiles is given."""
+        return self.customer_profiles_domain.domain_name
+
+    def grant_customer_profiles(self, grantee: iam.IGrantable, *actions: str) -> None:
+        """Let ``grantee`` (the Lambda function of a tool, say) use the
+        customer profiles of the instance:
+        ``pattern.grant_customer_profiles(function, "profile:SearchProfiles", "profile:CreateProfile")``.
+
+        The profiles are encrypted with a key of their own, which ``grantee``
+        is allowed to use as well."""
+        grantee.grant_principal.add_to_principal_policy(iam.PolicyStatement(
+            actions=list(actions),
+            resources=[Stack.of(self).format_arn(
+                service="profile", resource="domains", resource_name=self.customer_profiles_domain_name,
+            )],
+        ))
+        self._customer_profiles_key.grant_encrypt_decrypt(grantee)
 
     def register_experience(self, experience: "Experience") -> None:
         """Called by ``Experience``. Names must be unique: they name the agent,

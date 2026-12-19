@@ -123,6 +123,50 @@ def test_session_data_updater_sets_every_parameter(updater):
     ]
 
 
+def test_session_data_updater_marks_what_the_flow_had_no_value_for(updater):
+    """A profile field of a caller who has no profile arrives empty. A session
+    variable cannot be empty, and every variable a prompt names has to be
+    set: the agent then reads "(none)", which its prompt explains."""
+    import boto3
+    from botocore.validate import ParamValidator
+
+    from connect_pattern.prompts import NO_VALUE
+
+    event = _contact_event(parameters={
+        "language_name": "Spanish", "customer_name": "", "account_number": "  ", "plan": None,
+        # In case a reference that cannot be resolved is passed as it is written.
+        "city": "$.Customer.City",
+    })
+
+    assert updater.handler(event, None)["status"] == "success"
+
+    ((_, call),) = updater._qconnect.calls
+    values = {item["key"]: item["value"]["stringValue"] for item in call["data"]}
+
+    assert values == {
+        "language_name": "Spanish", "customer_name": "(none)", "account_number": "(none)", "plan": "(none)", "city": "(none)",
+    }
+    assert updater.NO_VALUE == NO_VALUE == "(none)"
+
+    # A variable the flow names and passes nothing for at all is set too.
+    updater._qconnect.calls.clear()
+    named = _contact_event(parameters={"_variables": "language_name, customer_name,plan", "language_name": "Spanish", "extra": "x"})
+
+    assert updater.handler(named, None) == {"status": "success", "keysSet": "language_name,customer_name,plan,extra"}
+    assert {item["key"]: item["value"]["stringValue"] for item in updater._qconnect.calls[0][1]["data"]} == {
+        "language_name": "Spanish", "customer_name": "(none)", "plan": "(none)", "extra": "x",
+    }
+
+    # The service takes this request, and would not take an empty value.
+    shape = boto3.client("qconnect", region_name="us-east-1").meta.service_model.operation_model("UpdateSessionData").input_shape
+
+    assert not ParamValidator().validate(call, shape).has_errors()
+
+    call["data"][1]["value"]["stringValue"] = ""
+
+    assert ParamValidator().validate(call, shape).has_errors()
+
+
 def test_session_data_updater_does_nothing_without_parameters(updater):
     assert updater.handler(_contact_event(), None) == {"status": "success", "keysSet": ""}
     assert updater._qconnect.calls == []
@@ -261,24 +305,50 @@ def test_outbound_call_reports_a_failure(outbound_caller, monkeypatch):
 
 # --- Charger doctor tools -----------------------------------------------------
 
-class FakeChargersTable:
-    """In-memory stand-in for the DynamoDB table of chargers."""
+ACCOUNT = "40123456"
 
-    def __init__(self):
+
+class FakeChargersTable:
+    """In-memory stand-in for the DynamoDB table of chargers: the chargers of
+    an account, under the account number and the charger's identifier."""
+
+    def __init__(self, chargers=()):
         self.items = {}
 
+        for charger in chargers:
+            self.put_item(Item=charger)
+
+    def query(self, KeyConditionExpression, ExpressionAttributeValues):
+        assert KeyConditionExpression == "AccountNumber = :account"
+
+        return {"Items": [
+            dict(item) for (account, _), item in sorted(self.items.items())
+            if account == ExpressionAttributeValues[":account"]
+        ]}
+
     def get_item(self, Key):
-        item = self.items.get(Key["CustomerAddress"])
+        assert set(Key) == {"AccountNumber", "ChargerId"}
+        item = self.items.get((Key["AccountNumber"], Key["ChargerId"]))
 
         return {"Item": dict(item)} if item else {}
 
     def put_item(self, Item):
-        self.items[Item["CustomerAddress"]] = dict(Item)
+        self.items[(Item["AccountNumber"], Item["ChargerId"])] = dict(Item)
 
     def update_item(self, Key, ExpressionAttributeValues, **_):
-        item = self.items[Key["CustomerAddress"]]
+        item = self.items[(Key["AccountNumber"], Key["ChargerId"])]
         item["state"] = ExpressionAttributeValues[":ready"]
         item.pop("error_code", None)
+
+
+def _chargers(account=ACCOUNT):
+    """What an account has after signing up: two chargers, one stopped by an error."""
+    common = {"AccountNumber": account, "model": "HomeCharge 11", "firmware_version": "3.2.1", "last_seen": "2026-12-19T10:00:00Z"}
+
+    return [
+        dict(common, ChargerId=f"EVC-{account[-4:]}-1", name="Garage", state="READY"),
+        dict(common, ChargerId=f"EVC-{account[-4:]}-2", name="Driveway", state="ERROR", error_code="E008"),
+    ]
 
 
 @pytest.fixture
@@ -289,7 +359,7 @@ def charger_tools(monkeypatch):
 
     import common
 
-    table = FakeChargersTable()
+    table = FakeChargersTable(_chargers() + _chargers("49999999"))
     monkeypatch.setattr(common, "table", table)
     monkeypatch.setattr(reboot, "table", table)
 
@@ -300,54 +370,232 @@ def _result(response):
     return json.loads(response["body"])
 
 
-def test_first_status_lookup_registers_a_demo_charger_with_a_fault(charger_tools):
-    get_status, _, table = charger_tools
+def test_status_lists_the_chargers_of_the_callers_account_and_no_others(charger_tools):
+    get_status, _, _ = charger_tools
 
-    status = _result(get_status.handler({"customer_address": "+34612345678"}, None))
+    status = _result(get_status.handler({"account_number": ACCOUNT}, None))
 
-    assert (status["status"], status["state"], status["error_code"]) == ("FOUND", "ERROR", "E008")
-    assert status["charger_id"] == "EVC-5678"
-    assert "+34612345678" in table.items
+    assert status["status"] == "FOUND"
+    assert [(charger["charger_id"], charger["name"], charger["state"], charger["error_code"]) for charger in status["chargers"]] == [
+        ("EVC-3456-1", "Garage", "READY", "NONE"), ("EVC-3456-2", "Driveway", "ERROR", "E008"),
+    ]
+
+
+@pytest.mark.parametrize("arguments", [{"account_number": "(none)"}, {"account_number": ""}, {}])
+def test_status_says_so_when_the_callers_number_has_no_account(charger_tools, arguments):
+    """The flow found no account for the number: the agent's variable reads "(none)"."""
+    get_status, _, _ = charger_tools
+
+    assert _result(get_status.handler(arguments, None))["status"] == "NO_ACCOUNT"
+
+
+def test_status_says_so_when_the_account_has_no_charger(charger_tools):
+    get_status, _, _ = charger_tools
+
+    assert _result(get_status.handler({"account_number": "41111111"}, None))["status"] == "NO_CHARGERS"
 
 
 def test_reboot_needs_the_customers_confirmation(charger_tools):
-    get_status, reboot, table = charger_tools
-    get_status.handler({"customer_address": "+34612345678"}, None)
+    _, reboot, table = charger_tools
+    charger = {"account_number": ACCOUNT, "charger_id": "EVC-3456-2"}
 
-    for arguments in ({"customer_address": "+34612345678"},
-                      {"customer_address": "+34612345678", "confirmed": False},
-                      {"customer_address": "+34612345678", "confirmed": "true"}):
+    for arguments in (charger, dict(charger, confirmed=False), dict(charger, confirmed="true")):
         assert _result(reboot.handler(arguments, None))["status"] == "NOT_CONFIRMED"
 
-    assert table.items["+34612345678"]["state"] == "ERROR"
+    assert table.items[(ACCOUNT, "EVC-3456-2")]["state"] == "ERROR"
 
 
 def test_reboot_clears_the_fault_and_status_confirms_it(charger_tools):
-    get_status, reboot, _ = charger_tools
-    get_status.handler({"customer_address": "+34612345678"}, None)
+    get_status, reboot, table = charger_tools
 
-    rebooted = _result(reboot.handler({"customer_address": "+34612345678", "confirmed": True}, None))
-    status = _result(get_status.handler({"customer_address": "+34612345678"}, None))
+    rebooted = _result(reboot.handler({"account_number": ACCOUNT, "charger_id": "EVC-3456-2", "confirmed": True}, None))
+    status = _result(get_status.handler({"account_number": ACCOUNT}, None))
 
     # The restart tool says that it started, not how it ended: an answer that
     # already said READY made the agent tell the customer so without reading
     # the charger again (seen in a conversation with the deployed agent).
     assert rebooted == {"status": "REBOOTED", "state": "RESTARTING"}
-    assert (status["state"], status["error_code"]) == ("READY", "NONE")
+    assert [(charger["state"], charger["error_code"]) for charger in status["chargers"]] == [("READY", "NONE"), ("READY", "NONE")]
+    # The other account's charger with the same error is as it was.
+    assert table.items[("49999999", "EVC-9999-2")]["state"] == "ERROR"
 
 
-def test_reboot_of_an_unknown_charger_is_refused(charger_tools):
-    _, reboot, _ = charger_tools
+@pytest.mark.parametrize("arguments", [
+    {"account_number": ACCOUNT, "charger_id": "EVC-0000-9"},        # no such charger
+    {"account_number": ACCOUNT, "charger_id": "EVC-9999-2"},        # a charger of another account
+    {"account_number": "(none)", "charger_id": "EVC-3456-2"},       # a caller without an account
+    {"account_number": ACCOUNT},
+])
+def test_reboot_only_restarts_a_charger_of_the_callers_account(charger_tools, arguments):
+    _, reboot, table = charger_tools
+    before = {key: dict(item) for key, item in table.items.items()}
 
-    result = _result(reboot.handler({"customer_address": "+34600000000", "confirmed": True}, None))
+    assert _result(reboot.handler(dict(arguments, confirmed=True), None))["status"] == "CHARGER_NOT_FOUND"
+    assert table.items == before
 
-    assert result["status"] == "CHARGER_NOT_FOUND"
+
+def test_charger_tools_report_a_failure_instead_of_raising(charger_tools, monkeypatch):
+    get_status, reboot, table = charger_tools
+
+    def broken(**_):
+        raise RuntimeError("table is gone")
+
+    monkeypatch.setattr(table, "query", broken)
+    monkeypatch.setattr(table, "get_item", broken)
+
+    assert _result(get_status.handler({"account_number": ACCOUNT}, None)) == {"status": "LOOKUP_ERROR", "reason": "table is gone"}
+    assert _result(reboot.handler({"account_number": ACCOUNT, "charger_id": "EVC-3456-2", "confirmed": True}, None))["status"] == "REBOOT_ERROR"
 
 
-def test_status_lookup_reports_a_failure_instead_of_raising(charger_tools):
-    get_status, _, _ = charger_tools
+# --- Sign-up tool -----------------------------------------------------------------
 
-    assert _result(get_status.handler({}, None))["status"] == "LOOKUP_ERROR"
+class FakeCustomerProfiles:
+    """Stand-in for the Customer Profiles client. Calls and answers that do
+    not fit the real API fail the test."""
+
+    def __init__(self, profiles=()):
+        import boto3
+
+        self._model = boto3.client("customer-profiles", region_name="us-east-1").meta.service_model
+        self.profiles = [dict(profile) for profile in profiles]
+        self.calls = []
+
+    def _check(self, operation, parameters):
+        from botocore.validate import ParamValidator
+
+        report = ParamValidator().validate(parameters, self._model.operation_model(operation).input_shape)
+
+        assert not report.has_errors(), report.generate_report()
+        assert parameters["DomainName"] == "amazon-connect-my-contact-center-domain"
+        self.calls.append((operation, parameters))
+
+    def search_profiles(self, **parameters):
+        self._check("SearchProfiles", parameters)
+        assert parameters["KeyName"] == "_phone"
+
+        return {"Items": [dict(profile) for profile in self.profiles if profile.get("PhoneNumber") in parameters["Values"]]}
+
+    def create_profile(self, **parameters):
+        self._check("CreateProfile", parameters)
+        profile = {key: value for key, value in parameters.items() if key != "DomainName"}
+        self.profiles.append(dict(profile, ProfileId=f"profile-{len(self.profiles) + 1}"))
+
+        return {"ProfileId": self.profiles[-1]["ProfileId"]}
+
+    def update_profile(self, **parameters):
+        self._check("UpdateProfile", parameters)
+        (profile,) = [profile for profile in self.profiles if profile["ProfileId"] == parameters["ProfileId"]]
+        profile.update({key: value for key, value in parameters.items() if key not in ("DomainName", "ProfileId")})
+
+        return {"ProfileId": profile["ProfileId"]}
+
+
+PHONE = "+34600000001"
+
+
+def _sign_up(monkeypatch, profiles=(), chargers=()):
+    monkeypatch.setenv("TABLE_NAME", "chargers")
+    monkeypatch.setenv("DOMAIN_NAME", "amazon-connect-my-contact-center-domain")
+    module = load_handler("assets/sign_up/tool/index.py")
+    monkeypatch.setattr(module, "profiles", FakeCustomerProfiles(profiles))
+    monkeypatch.setattr(module, "table", FakeChargersTable(chargers))
+
+    return module
+
+
+def test_sign_up_gives_a_new_caller_a_profile_an_account_and_two_chargers(monkeypatch):
+    module = _sign_up(monkeypatch)
+    drawn = []
+    monkeypatch.setattr(module.secrets, "randbelow", lambda below: drawn.append(below) or 0)
+
+    result = _result(module.handler({"customer_address": PHONE, "first_name": " Ana ", "last_name": "García"}, None))
+
+    (profile,) = module.profiles.profiles
+    account = profile["AccountNumber"]
+
+    assert (profile["PhoneNumber"], profile["FirstName"], profile["LastName"]) == (PHONE, "Ana", "García")
+    # Eight digits, the first never a zero: the lowest number that can be drawn.
+    assert account == "10000000" and drawn == [90_000_000]
+
+    assert result == {
+        "status": "REGISTERED", "account_number": account, "first_name": "Ana",
+        "chargers": [{"name": "Garage", "model": "HomeCharge 11"}, {"name": "Driveway", "model": "HomeCharge 22"}],
+    }
+
+    # The chargers are the account's, as the charger doctor's tools read them:
+    # one is ready and one is stopped by the error the knowledge base explains.
+    garage, driveway = (module.table.items[key] for key in sorted(module.table.items))
+
+    assert {key[0] for key in module.table.items} == {account}
+    assert (garage["ChargerId"], garage["state"], "error_code" in garage) == (f"EVC-{account[-4:]}-1", "READY", False)
+    assert (driveway["ChargerId"], driveway["state"], driveway["error_code"]) == (f"EVC-{account[-4:]}-2", "ERROR", "E008")
+    assert {"name", "model", "firmware_version", "last_seen"} <= set(garage)
+
+
+def test_sign_up_fills_in_the_profile_connect_made_for_a_number_that_has_called(monkeypatch):
+    """Connect makes a customer profile out of the record of a number's first
+    call (seen in an account: the flow found one for a caller nobody had
+    registered). A second profile for the same number would make the flow's
+    look-up find several, and then none of their fields."""
+    module = _sign_up(monkeypatch, profiles=[{"ProfileId": "made-by-connect", "PhoneNumber": PHONE}])
+
+    result = _result(module.handler({"customer_address": PHONE, "first_name": "Ana"}, None))
+
+    (profile,) = module.profiles.profiles
+
+    assert result["status"] == "REGISTERED"
+    assert (profile["ProfileId"], profile["FirstName"], profile["AccountNumber"]) == ("made-by-connect", "Ana", result["account_number"])
+    assert "LastName" not in profile
+    assert [operation for operation, _ in module.profiles.calls] == ["SearchProfiles", "UpdateProfile"]
+
+
+def test_sign_up_leaves_a_customer_who_is_registered_as_they_are(monkeypatch):
+    registered = {"ProfileId": "p-1", "PhoneNumber": PHONE, "FirstName": "Ana", "AccountNumber": ACCOUNT}
+    module = _sign_up(monkeypatch, profiles=[registered], chargers=_chargers())
+    before = dict(module.table.items)
+
+    result = _result(module.handler({"customer_address": PHONE, "first_name": "Anna"}, None))
+
+    assert (result["status"], result["account_number"], result["first_name"]) == ("ALREADY_REGISTERED", ACCOUNT, "Ana")
+    assert [charger["name"] for charger in result["chargers"]] == ["Garage", "Driveway"]
+    assert module.profiles.profiles == [registered] and module.table.items == before
+    assert [operation for operation, _ in module.profiles.calls] == ["SearchProfiles"]
+
+
+def test_sign_up_gives_chargers_to_an_account_that_lost_them(monkeypatch):
+    registered = {"ProfileId": "p-1", "PhoneNumber": PHONE, "FirstName": "Ana", "AccountNumber": ACCOUNT}
+    module = _sign_up(monkeypatch, profiles=[registered])
+
+    result = _result(module.handler({"customer_address": PHONE, "first_name": "Ana"}, None))
+
+    assert result["status"] == "ALREADY_REGISTERED" and len(result["chargers"]) == 2
+    assert {key[0] for key in module.table.items} == {ACCOUNT}
+
+
+@pytest.mark.parametrize("arguments, status", [
+    ({"customer_address": PHONE}, "NAME_NEEDED"),
+    ({"customer_address": PHONE, "first_name": "  "}, "NAME_NEEDED"),
+    ({"first_name": "Ana"}, "NO_PHONE_NUMBER"),
+    ({"customer_address": "(none)", "first_name": "Ana"}, "NO_PHONE_NUMBER"),
+])
+def test_sign_up_registers_nobody_without_a_name_and_a_number(monkeypatch, arguments, status):
+    module = _sign_up(monkeypatch)
+
+    assert _result(module.handler(arguments, None))["status"] == status
+    assert module.profiles.calls == [] and module.table.items == {}
+
+
+def test_sign_up_reports_a_failure_instead_of_raising(monkeypatch):
+    module = _sign_up(monkeypatch)
+
+    def refused(**_):
+        raise RuntimeError("AccessDeniedException")
+
+    monkeypatch.setattr(module.profiles, "search_profiles", refused)
+
+    assert _result(module.handler({"customer_address": PHONE, "first_name": "Ana"}, None)) == {
+        "status": "REGISTRATION_ERROR", "reason": "AccessDeniedException",
+    }
 
 
 # --- Profile finder (custom resource) -------------------------------------------
