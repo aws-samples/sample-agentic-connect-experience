@@ -345,13 +345,42 @@ BOT_ROLE = "Shared-LexBotRole"
 CONNECT_LEX_ROLE = "AWSServiceRoleForLexV2Bots_AmazonConnect_111122223333"
 
 
-def _lex_answers():
+# How a locale says that Deepgram transcribes the caller, as the Lex API gives it.
+DEEPGRAM_EARS = {
+    "speechModelPreference": "Deepgram",
+    "speechModelConfig": {"deepgramConfig": {
+        "apiTokenSecretArn": "arn:aws:secretsmanager:us-east-1:111122223333:secret:deepgram-AbCdEf",
+        "modelId": "nova-3-general",
+    }},
+}
+
+
+def _lex_answers(speech=None, statuses=None, failure=None):
+    """``speech``: locale -> its speech recognition settings (none: the locale
+    is as Lex creates it). ``statuses``: locale -> its build status."""
+    speech, statuses = speech or {}, {"en_US": "Built", "es_ES": "Built", **(statuses or {})}
+
+    def locale(botId, botVersion, localeId):
+        described = {"botId": botId, "botVersion": botVersion, "localeId": localeId, "botLocaleStatus": statuses[localeId]}
+
+        if localeId in speech:
+            described["speechRecognitionSettings"] = speech[localeId]
+
+        if failure and statuses[localeId] == "Failed":
+            described["failureReasons"] = [failure]
+
+        return described
+
     return {
         "describe_bot_alias": {"botId": "BOT1234567", "botAliasId": "ALIAS12345", "botAliasName": "Prod", "botVersion": "2"},
         "describe_bot_version": {
             "botId": "BOT1234567", "botName": "MyBot", "botVersion": "2",
             "roleArn": f"arn:aws:iam::111122223333:role/{BOT_ROLE}",
         },
+        "list_bot_locales": {"botId": "BOT1234567", "botVersion": "2", "botLocaleSummaries": [
+            {"localeId": locale_id, "botLocaleStatus": status} for locale_id, status in statuses.items()
+        ]},
+        "describe_bot_locale": locale,
     }
 
 
@@ -389,14 +418,14 @@ def _iam_answers(roles_that_exist=(BOT_ROLE, CONNECT_LEX_ROLE)):
     }
 
 
-def _session(connect=None, qconnect=None, logs=None, trail=PUBLISHED_THEN_ATTACHED, around_failure=(), iam=None):
+def _session(connect=None, qconnect=None, logs=None, trail=PUBLISHED_THEN_ATTACHED, around_failure=(), iam=None, lex=None):
     return StandInSession(
         connect=connect or _connect_answers(),
         qconnect=qconnect or _qconnect_answers(),
         logs=logs or _logs_answers(),
         cloudtrail=_trail_answers(trail, around_failure),
         iam=iam or _iam_answers(),
-        **{"lexv2-models": _lex_answers()},
+        **{"lexv2-models": lex or _lex_answers()},
     )
 
 
@@ -495,6 +524,65 @@ FAILED_TOOL = [{
         "aiAgentVersion": 1, "aiAgentName": "OrdersAgent",
     },
 }]
+
+
+def _flow_log(*entries):
+    return {"filter_log_events": {"events": [
+        {"message": json.dumps({"ContactId": CONTACT_ID, "ContactFlowName": "FrontDesk", **entry})} for entry in entries
+    ]}}
+
+
+# As the flow log of a call had them: a voice the provider would not speak
+# with. The greeting fails, and so does the error message, which is spoken
+# with the same voice: the caller hears nothing and the call is hung up.
+VOICE_REFUSED = {"ErrorCode": "BadRequest", "Message": "Flux models are not supported on the `/v1/speak` endpoint."}
+GREETING = {
+    "ContactFlowModuleType": "PlayPrompt", "Identifier": "c7eb84c7", "Timestamp": "2026-12-19T00:34:52.197Z",
+    "Parameters": {"Text": "Thank you for calling.", "TextToSpeechType": "text", "Voice": "carmen", "Engine": "deepgram:flux"},
+}
+
+
+def test_a_block_of_the_flow_that_failed_is_reported_with_what_it_was_told(script, tmp_path, capsys):
+    logs = _flow_log(
+        GREETING,
+        {"Results": "Error", "ContactFlowModuleType": "PlayPrompt", "Identifier": "c7eb84c7", "ErrorDetails": VOICE_REFUSED},
+        {"Results": "Error", "ContactFlowModuleType": "PlayPrompt", "Identifier": "Play error message", "ErrorDetails": VOICE_REFUSED},
+        {"ContactFlowModuleType": "Disconnect", "Identifier": "Disconnect", "Parameters": {}},
+    )
+
+    report, _ = _diagnose(script, tmp_path, _session(logs=logs))
+    printed = capsys.readouterr().out
+
+    assert report.findings == [
+        "Block 'c7eb84c7' (PlayPrompt) of flow 'FrontDesk' failed: BadRequest: "
+        "Flux models are not supported on the `/v1/speak` endpoint.",
+        "Block 'Play error message' (PlayPrompt) of flow 'FrontDesk' failed: BadRequest: "
+        "Flux models are not supported on the `/v1/speak` endpoint.",
+    ]
+    # The voice a block spoke with is shown, which is what to look at first.
+    assert "Voice=carmen  Engine=deepgram:flux" in printed
+
+
+def test_a_block_that_failed_without_saying_why_is_still_reported(script, tmp_path):
+    logs = _flow_log({"Results": "Error", "ContactFlowModuleType": "GetUserInput", "Identifier": "Get customer input"})
+
+    report, _ = _diagnose(script, tmp_path, _session(logs=logs))
+
+    assert report.findings == [
+        "Block 'Get customer input' (GetUserInput) of flow 'FrontDesk' failed: the flow log gives no reason",
+    ]
+
+
+def test_a_block_that_gave_a_result_is_not_a_failure(script, tmp_path):
+    logs = _flow_log(
+        GREETING,
+        {"ContactFlowModuleType": "InvokeExternalResource", "Identifier": "Extract country code", "ExternalResults": {"country_code": "+34"}},
+        {"ContactFlowModuleType": "EvaluateDataTableValues", "Identifier": "Load lang config", "ResultData": {"Result": "EXECUTION_RESULT"}},
+    )
+
+    report, _ = _diagnose(script, tmp_path, _session(logs=logs))
+
+    assert report.findings == []
 
 
 def _handed_over_step(number, name, agent, status="OK", description=None, **attributes):
@@ -753,6 +841,40 @@ def test_the_role_callers_reach_the_bot_with_is_shown_with_what_it_may_do(script
     assert "[AmazonLexV2BotPolicy] Allow [\"polly:SynthesizeSpeech\"] on *" in printed
     assert set(written["bot_roles"]) == {BOT_ROLE, CONNECT_LEX_ROLE}
     assert report.findings == []
+
+
+def test_who_transcribes_the_caller_is_read_from_the_bot_version_callers_reach(script, tmp_path, capsys):
+    """Not from the bot as last saved: a version keeps the speech recognition
+    it was published with, and the alias callers reach points at a version."""
+    session = _session(lex=_lex_answers(speech={"es_ES": DEEPGRAM_EARS}))
+
+    report, written = _diagnose(script, tmp_path, session)
+    printed = capsys.readouterr().out
+    asked = [parameters for method, parameters in session.client("lexv2-models").calls if method == "describe_bot_locale"]
+
+    assert asked == [
+        {"botId": "BOT1234567", "botVersion": "2", "localeId": "en_US"},
+        {"botId": "BOT1234567", "botVersion": "2", "localeId": "es_ES"},
+    ]
+    assert "en_US: the caller is transcribed by the model Lex uses by default (Standard); the language is Built" in printed
+    assert "es_ES: the caller is transcribed by Deepgram (nova-3-general); the language is Built" in printed
+    assert written["speech_recognition"] == {
+        "en_US": {"preference": None, "model": None, "status": "Built"},
+        "es_ES": {"preference": "Deepgram", "model": "nova-3-general", "status": "Built"},
+    }
+    # Where the key is kept is nobody's business but the account's.
+    assert "secretsmanager" not in json.dumps(written["speech_recognition"])
+    assert report.findings == []
+
+
+def test_a_language_of_the_bot_that_is_not_built_is_reported(script, tmp_path):
+    lex = _lex_answers(statuses={"es_ES": "Failed"}, failure="The secret could not be read.")
+
+    report, _ = _diagnose(script, tmp_path, _session(lex=lex))
+
+    assert report.findings == [
+        "Language es_ES of the bot version callers reach (2) is Failed, not Built: The secret could not be read.",
+    ]
 
 
 def test_a_role_that_does_not_exist_is_said_so(script, tmp_path, capsys):

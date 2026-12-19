@@ -108,7 +108,9 @@ When the voice provider is Deepgram or ElevenLabs, `ConnectPattern` provisions a
 
 Setting `voice_provider='deepgram'` or `voice_provider='elevenlabs'` on `ConnectPatternProps` makes contact flows read Deepgram and ElevenLabs specific voice parameters (voice id and model) from the Data Table row corresponding to the caller's country code, so the voice used to speak to each caller is chosen at contact time from the customer's language configuration.
 
-The alternative provider is `amazon`, which maps the same Data Table columns to [Amazon Connect Agentic Voices](https://docs.aws.amazon.com/connect/latest/adminguide/agentic-voice.html) with per-language overrides.
+The alternative provider is `amazon`, which maps the same Data Table columns to [Amazon Connect Agentic Voices](https://docs.aws.amazon.com/connect/latest/adminguide/agentic-voice.html) with per-language overrides. It is what the sample app ships with, since it needs no API key.
+
+The Deepgram voices are the Aura-2 ones: the language rows carry the model `deepgram:aura-2` and a voice name (`nestor`, `arcas`), which Connect combines with the language into Deepgram's `aura-2-nestor-es`. Deepgram's newer Flux TTS voices cannot be used this way: Connect calls the Deepgram endpoint that serves Aura, and Deepgram refuses Flux models there (tried in December 2026).
 
 ### Voice profiles: speech recognition and turn-taking
 
@@ -570,6 +572,25 @@ Then dial the claimed number: the front door answers, asks what you need and han
 
 A knowledge base cannot be changed in place: when CloudFormation updates it, it also tries to update the assistant association, which fails with "Update operation is not supported" and rolls the stack back. To change a knowledge base (its name, its bucket, its tags), destroy and deploy the stack it is in.
 
+The voice provider of a deployed app can be changed, in an order that depends on the direction, because the contact flows of the experience stacks read the ARN of the provider's secret from the shared stack.
+
+To a third-party provider, the secret has to hold the key before the flows use it:
+
+```bash
+cdk deploy AgenticConnectStack        # creates the secret; callers keep the voice they had
+aws secretsmanager put-secret-value --secret-id <SecretArn> --secret-string '{"apiToken": "your-api-key-here"}'
+cdk deploy --all                      # the flows switch to the provider's voice
+```
+
+Back to Amazon voices, the flows have to let go of the secret before the shared stack can remove it. `cdk deploy --all` would update the shared stack first, and CloudFormation does not delete a value that another stack still reads:
+
+```bash
+cdk deploy CustomerSupportStack TechnicianVisitStack ChargerDoctorStack FrontDoorStack --exclusively
+cdk deploy AgenticConnectStack
+```
+
+Who transcribes the caller is a setting of the Lex bot, in the shared stack alone: changing it is one `cdk deploy AgenticConnectStack`, which rebuilds the bot's languages and publishes a new bot version. `scripts/diagnose_call.py` shows which model transcribes each language on the version callers reach.
+
 ### Changing an experience that is deployed
 
 Change the prompt of an experience, deploy its stack, and callers get the new prompt. Nothing has to be destroyed or published:
@@ -617,7 +638,9 @@ python scripts/diagnose_call.py                     # the last call
 python scripts/diagnose_call.py --contact-id <id>   # a given call
 ```
 
-The script only reads. It checks the knowledge bases (status, documents, a search with your own credentials), every AI agent (tools, the knowledge base its `Retrieve` tool points to, the security profiles Connect lists for the agent under each of its ARNs), and then the call itself: what the agent did step by step, with the error of any step that failed, and which contact flows and blocks ran. It ends with a list of what looks wrong.
+The script only reads. It checks the knowledge bases (status, documents, a search with your own credentials), every AI agent (tools, the knowledge base its `Retrieve` tool points to, the security profiles Connect lists for the agent under each of its ARNs), and then the call itself: what the agent did step by step, with the error of any step that failed, and which contact flows and blocks ran, with the voice each block spoke with and the reason of any block that failed. It also shows who transcribes the caller in each language of the bot version that answers calls. It ends with a list of what looks wrong.
+
+With a third-party voice, a call that is hung up after a few seconds of silence usually means the provider refused to speak: a key it does not accept, or a model or voice it does not have. The error message of the flow is spoken with the same voice, so the caller hears nothing. The provider's answer is in the list.
 
 Everything it read is written to `diagnosis.json`, which holds the conversation and the caller's phone number. The file is in `.gitignore`.
 

@@ -901,16 +901,28 @@ def check_flow_log(report, logs, instance_alias, contact):
         details = []
         parameters_logged = entry.get("Parameters") or {}
 
-        for key in ("Text", "TextToSpeechType", "Queue", "FlowLoggingBehavior"):
+        for key in ("Text", "TextToSpeechType", "Voice", "Engine", "GlobalVoice", "GlobalEngine", "Queue", "FlowLoggingBehavior"):
             if isinstance(parameters_logged, dict) and parameters_logged.get(key):
                 details.append(f"{key}={short(parameters_logged[key], 160)}")
 
-        for key in ("Results", "ExternalResults"):
+        for key in ("Results", "ExternalResults", "ErrorDetails"):
             if entry.get(key):
-                details.append(f"{key}={short(entry[key], 240)}")
+                details.append(f"{key}={short(entry[key], 400)}")
 
         report.line(f"{entry.get('Timestamp', '')}  [{flow}]  {entry.get('ContactFlowModuleType', '')}"
                     f"  {'  '.join(details)}")
+
+        # A block that failed, with what it was refused: the answer of a
+        # voice provider, of the Lex bot, of a Lambda function.
+        error = entry.get("ErrorDetails")
+
+        if error or entry.get("Results") == "Error":
+            error = error if isinstance(error, dict) else {"Message": error}
+            said = ": ".join(str(part) for part in (error.get("ErrorCode"), error.get("Message")) if part)
+            report.finding(
+                f"Block '{entry.get('Identifier', '?')}' ({entry.get('ContactFlowModuleType', '?')}) of flow "
+                f"'{flow}' failed: {said or 'the flow log gives no reason'}"
+            )
 
     if not entries:
         report.line("no log entries for this call (they can take a minute to arrive)")
@@ -982,12 +994,43 @@ def check_bot_roles(report, connect, lex, iam, instance):
         role_name = last_part(version["roleArn"])
 
         report.line(f"alias {alias.get('botAliasName')} -> version {alias['botVersion']} of {version.get('botName')}")
+        report.attempt("read who transcribes the caller", check_speech_recognition, report, lex, bot_id, alias["botVersion"])
         report.raw["bot_roles"][role_name] = print_role(report, iam, "runs as", role_name)
 
     managed = f"AWSServiceRoleForLexV2Bots_AmazonConnect_{instance['Arn'].split(':')[4]}"
 
     if managed not in report.raw["bot_roles"]:
         report.raw["bot_roles"][managed] = print_role(report, iam, "Connect's own role for Lex bots:", managed)
+
+
+def check_speech_recognition(report, lex, bot_id, bot_version):
+    """Who transcribes the caller, in each language of the bot version that
+    callers reach. A version keeps the speech recognition it was published
+    with, so this is what a call gets, whatever was changed since."""
+    report.raw.setdefault("speech_recognition", {})
+
+    # The bot has a handful of locales: one page.
+    for summary in lex.list_bot_locales(botId=bot_id, botVersion=bot_version).get("botLocaleSummaries", []):
+        locale_id = summary["localeId"]
+        locale = lex.describe_bot_locale(botId=bot_id, botVersion=bot_version, localeId=locale_id)
+        settings = locale.get("speechRecognitionSettings") or {}
+        model = ((settings.get("speechModelConfig") or {}).get("deepgramConfig") or {}).get("modelId")
+        status = locale.get("botLocaleStatus")
+
+        report.raw["speech_recognition"][locale_id] = {
+            "preference": settings.get("speechModelPreference"), "model": model, "status": status,
+        }
+        report.line(
+            f"  {locale_id}: the caller is transcribed by "
+            f"{settings.get('speechModelPreference') or 'the model Lex uses by default (Standard)'}"
+            f"{f' ({model})' if model else ''}; the language is {status}"
+        )
+
+        if status != "Built":
+            report.finding(
+                f"Language {locale_id} of the bot version callers reach ({bot_version}) is {status}, not Built"
+                + (f": {'; '.join(locale['failureReasons'])}" if locale.get("failureReasons") else ".")
+            )
 
 
 def list_queue_flows_and_prompts(report, connect, instance_id):
