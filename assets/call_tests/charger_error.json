@@ -40,7 +40,13 @@
     ],
     "given": {
       "ChargerDoctor": {
-        "last_call": "(none)"
+        "last_call": "(none)",
+        "transferred": "true",
+        "transfer_prompt": "revise su cargador"
+      },
+      "FrontDoor": {
+        "transferred": "(none)",
+        "welcome_prompt": "En qué podemos ayudarle"
       }
     },
     "ended_by": "agent",

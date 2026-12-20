@@ -17,8 +17,13 @@ DEFAULT_PERSONA = (
     "Don't invent a name for yourself or mention that you are an AI agent",
 )
 
+# How the caller reached the agent: whether another experience transferred
+# them, and the two lines of the language row of which the flow says one
+# before the agent's first turn.
+ARRIVAL_VARIABLES = ("transferred", "welcome_prompt", "transfer_prompt")
+
 # Set on every contact by the flow (see contact_flows.DEFAULT_SESSION_DATA).
-DEFAULT_SESSION_VARIABLES = ("language_name", "customer_address")
+DEFAULT_SESSION_VARIABLES = ("language_name", "customer_address", *ARRIVAL_VARIABLES)
 
 # What a session variable reads when the flow had no value for it (the Lambda
 # function that sets the session data writes it: assets/func_update_session_data).
@@ -39,6 +44,21 @@ Current conversation details:
 - assistantId: {{$.assistantId}}
 - dateTime: {{$.dateTime}}
 </system_variables>"""
+
+# What an agent is told about how the caller reached it. The flow speaks
+# before the agent does, and the agent does not hear it: the welcome prompt,
+# or the transfer prompt for a caller another experience passed on. Such a
+# caller comes with a conversation the agent took no part in. Without this,
+# an agent took the "yes" that answered the transfer prompt for a wish to
+# speak to a person, and spoke of a colleague's transfer as its own (seen on
+# calls). The line also shows how the contact center addresses its customers.
+ARRIVAL = """\
+<arrival>
+Before your first reply the contact center said one line to the customer, in a voice of its own. That line is not in the conversation, and it was not you who said it:
+- When <transferred> is true, a colleague of another team answered the customer first and transferred them to you. Everything in the conversation before your first reply is between that colleague and the customer: what the colleague said and did is theirs, not yours. The customer was then told: <transfer_prompt>
+- When <transferred> has no value, the call began with you, and the customer was told: <welcome_prompt>
+What the customer says next answers that line. Go on from there: do NOT greet the customer again, and do NOT ask again what the line asked. Address the customer the way the line does, as formally or as informally.
+</arrival>"""
 
 _MESSAGE_FORMAT = """\
 <message_format>
@@ -232,6 +252,10 @@ def voice_agent_prompt(
     ``role`` says who the agent is. ``instructions`` are its rules: a list,
     which is numbered for you, or one text that is used as it is.
     ``session_variables`` are the ``{{$.Custom.<name>}}`` values the flow sets.
+    When ``ARRIVAL_VARIABLES`` are among them, as they are by default, the
+    prompt tells the agent how the customer reached it: whether a colleague
+    transferred them, and what the contact center said to them just before
+    the agent's first turn. Your instructions need not say it again.
 
     By default the agent speaks the language of the caller's language row.
     Pass the languages of a multilingual voice as ``follow_caller_language``
@@ -285,6 +309,8 @@ def voice_agent_prompt(
         + "\n".join(f"- {name}: {{{{$.Custom.{name}}}}}" for name in session_variables)
         + f"\nA variable that reads {NO_VALUE} has no value in this conversation."
         + "\n</custom_variables>",
+        # Only an agent that is given all of it can be told what it means.
+        ARRIVAL if set(ARRIVAL_VARIABLES) <= set(session_variables) else None,
         "<instructions>\n"
         + (instructions.strip() if isinstance(instructions, str) else _numbered(instructions))
         + "\n</instructions>",

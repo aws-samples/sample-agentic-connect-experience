@@ -36,12 +36,6 @@ AGENTIC_VOICE_FLOW_PATH = ASSETS_PATH / "flows" / "agentic_voice.json"
 QUEUE_HOLD_FLOW_PATH = ASSETS_PATH / "flows" / "queue_hold.json"
 ESCALATION_SUMMARY_FLOW_PATH = ASSETS_PATH / "flows" / "escalation_summary.json"
 
-# What a prompt reads as {{$.Custom.<key>}} unless a flow sets its own session data.
-DEFAULT_SESSION_DATA = {
-    "language_name": f"$.DataTables.{LANG_CONFIG_QUERY}.language_name",
-    "customer_address": "$.CustomerEndpoint.Address",
-}
-
 # Where a flow finds the tool with which the agent gave the contact back, and
 # what the agent gave that tool: each input under its name.
 TOOL_ATTRIBUTE = "$.Lex.SessionAttributes.Tool"
@@ -66,6 +60,22 @@ DETAIL_VIEW = "view/detail:1"
 # the flow of another experience. That flow then greets the caller with the
 # transfer prompt of its language row instead of the welcome prompt.
 TRANSFERRED_ATTRIBUTE = "transferred"
+
+# What a prompt reads as {{$.Custom.<key>}} unless a flow sets its own session
+# data: the caller's language and number, and how the caller reached the
+# agent. The flow says one line to the caller before the agent's first turn,
+# the welcome prompt or, to a caller another experience transferred, the
+# transfer prompt. The agent does not hear it, and a transferred caller comes
+# with a conversation the agent was not part of: an agent that was not told
+# took a "yes" to a question it had not seen for a wish to speak to a person,
+# and spoke of what a colleague had done as its own (seen on calls).
+DEFAULT_SESSION_DATA = {
+    "language_name": f"$.DataTables.{LANG_CONFIG_QUERY}.language_name",
+    "customer_address": "$.CustomerEndpoint.Address",
+    "transferred": ATTRIBUTE_NAMESPACE + TRANSFERRED_ATTRIBUTE,
+    "welcome_prompt": f"$.DataTables.{LANG_CONFIG_QUERY}.welcome_prompt",
+    "transfer_prompt": f"$.DataTables.{LANG_CONFIG_QUERY}.transfer_prompt",
+}
 
 # Where a flow finds what its look-up of the caller in Customer Profiles
 # found: "$.Customer.FirstName", "$.Customer.Attributes.Plan"...

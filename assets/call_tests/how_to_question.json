@@ -25,6 +25,15 @@
       "TransferToCustomerSupport",
       "Complete"
     ],
+    "given": {
+      "FrontDoor": {
+        "transferred": "(none)"
+      },
+      "CustomerSupport": {
+        "transferred": "true",
+        "transfer_prompt": "atención al cliente"
+      }
+    },
     "ended_by": "agent",
     "queued": false
   }

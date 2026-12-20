@@ -21,6 +21,12 @@
     "speaks_before": [
       "Complete"
     ],
+    "given": {
+      "CustomerSupport": {
+        "transferred": "(none)",
+        "welcome_prompt": "how can we help"
+      }
+    },
     "ended_by": "agent",
     "queued": false
   }

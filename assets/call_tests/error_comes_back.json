@@ -35,17 +35,19 @@
       "TransferToChargerDoctor",
       "Escalate"
     ],
-    "given": {
-      "FrontDoor": {
-        "last_call": "ChargerDoctor"
-      },
-      "ChargerDoctor": {
-        "last_call": "E008"
-      }
-    },
     "says": [
       "reinici"
     ],
+    "given": {
+      "FrontDoor": {
+        "last_call": "ChargerDoctor",
+        "transferred": "(none)"
+      },
+      "ChargerDoctor": {
+        "last_call": "E008",
+        "transferred": "true"
+      }
+    },
     "contact_attributes": {
       "escalated_by": "ChargerDoctor",
       "escalation_reason": "E008",

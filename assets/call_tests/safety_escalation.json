@@ -26,6 +26,11 @@
     "says": [
       "stop using"
     ],
+    "given": {
+      "CustomerSupport": {
+        "transferred": "(none)"
+      }
+    },
     "contact_attributes": {
       "escalated_by": "CustomerSupport",
       "escalation_reason": true,

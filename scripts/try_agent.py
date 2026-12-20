@@ -32,8 +32,11 @@ The agent is given what the contact flow of its experience would give it:
 the session variables the deployed flow sets, with the values they would
 have on a call from ``--caller``. A variable the flow reads from the
 caller's customer profile gets the field of the profile that number has,
-and reads "(none)" when the number has no profile, as on a call. So a
-number that has signed up is a customer here too:
+and reads "(none)" when the number has no profile, as on a call. A variable
+the flow reads from its language row gets what the row of ``--language`` has:
+the line the flow says to a caller before the agent's turn, for one. And an
+agent the caller is transferred to is told so, as its flow would tell it. So
+a number that has signed up is a customer here too:
 
     python scripts/try_agent.py --contact last --experience SignUp --caller +10000000009 "Hola" "Me llamo Ana García"
     python scripts/try_agent.py --contact last --experience FrontDoor --caller +10000000009 "Mi cargador muestra un error" "Sí, por favor"
@@ -103,11 +106,20 @@ AGENT_NAME = re.compile(r"^(?P<experience>.+)Agent-[0-9a-f]+$")
 DEFAULT_SESSION_DATA = {
     "language_name": "$.DataTables.LangConfig.language_name",
     "customer_address": "$.CustomerEndpoint.Address",
+    "transferred": "$.Attributes.transferred",
+    "welcome_prompt": "$.DataTables.LangConfig.welcome_prompt",
+    "transfer_prompt": "$.DataTables.LangConfig.transfer_prompt",
 }
 # Where a flow finds what its look-up of the caller in Customer Profiles
 # found, and what a variable reads when the flow has no value for it.
 PROFILE_NAMESPACE = "$.Customer."
 NO_VALUE = "(none)"
+# Where a flow finds the row of its language table that it loaded for the
+# caller, and the attributes of the contact. A flow marks a contact as
+# transferred before it sends the caller to the flow of another experience.
+LANGUAGE_ROW_NAMESPACE = "$.DataTables."
+ATTRIBUTE_NAMESPACE = "$.Attributes."
+TRANSFERRED_ATTRIBUTE = "transferred"
 
 # The input of a tool that gives the call back in which the agent writes its
 # last words to the caller, for the flow to say (connect_pattern/contact_flows.py).
@@ -204,10 +216,8 @@ def last_call(connect, instance_id, hours=24):
     )
 
 
-def flow_session_data(connect, instance_id, experience):
-    """What the contact flow of an experience sets as session data, read from
-    the flow as it is deployed: {variable: where the flow takes it from}.
-    What every flow of the pattern sets when there is no such flow."""
+def deployed_flow(connect, instance_id, experience):
+    """The contact flow of an experience as it is deployed, or None."""
     flows = [
         flow for flow in diagnosis.pages(
             connect, "list_contact_flows", "ContactFlowSummaryList", InstanceId=instance_id, ContactFlowTypes=["CONTACT_FLOW"],
@@ -216,13 +226,16 @@ def flow_session_data(connect, instance_id, experience):
     ]
 
     if not flows:
-        return dict(DEFAULT_SESSION_DATA)
+        return None
 
-    content = json.loads(
-        connect.describe_contact_flow(InstanceId=instance_id, ContactFlowId=flows[0]["Id"])["ContactFlow"]["Content"]
-    )
+    return json.loads(connect.describe_contact_flow(InstanceId=instance_id, ContactFlowId=flows[0]["Id"])["ContactFlow"]["Content"])
 
-    for action in content.get("Actions", []):
+
+def flow_session_data(content):
+    """What a contact flow sets as session data: {variable: where the flow
+    takes it from}. What every flow of the pattern sets when there is no
+    flow, or it sets none."""
+    for action in (content or {}).get("Actions", []):
         attributes = (action.get("Parameters") or {}).get("LambdaInvocationAttributes")
 
         # The block that calls the function that sets the session data.
@@ -248,10 +261,44 @@ def profile_of(session, instance, caller):
     return found[0] if len(found) == 1 else None
 
 
-def session_values(session, instance, references, language, caller):
+def language_row(connect, instance_id, content, language):
+    """The row of its language table that a flow loads for a caller who is
+    spoken to in ``language``: {column: value}. Empty when the flow loads
+    none, has no row in that language, or the table cannot be read.
+
+    A flow picks the row by the country code of the caller's number. Here it
+    is picked by the language, which is what the terminal is told."""
+    tables = [
+        action["Parameters"].get("DataTableId") for action in (content or {}).get("Actions", [])
+        if action.get("Type") == "EvaluateDataTableValues" and isinstance(action.get("Parameters"), dict)
+    ]
+
+    if not tables or not tables[0]:
+        return {}
+
+    try:
+        rows = {}
+
+        for value in diagnosis.pages(connect, "list_data_table_values", "Values", InstanceId=instance_id, DataTableId=tables[0]):
+            # A row is a record: one value for each of its columns.
+            record = value.get("RecordId") or json.dumps(value.get("PrimaryValues"), sort_keys=True, default=str)
+            rows.setdefault(record, {})[value["AttributeName"]] = value.get("Value")
+    except (ClientError, BotoCoreError) as error:
+        print(f"   !! the language table of the flow could not be read: {error}")
+        return {}
+
+    return next((row for row in rows.values() if (row.get("language_name") or "").lower() == language.lower()), {})
+
+
+def session_values(session, instance, references, language, caller, row=None, transferred=False):
     """The session data a flow would set on a call from ``caller``: the value
-    of every variable, as the function the flow calls writes them."""
+    of every variable, as the function the flow calls writes them.
+
+    ``row`` is the language row the flow would load. ``transferred`` says
+    that the caller reaches the flow from another experience, which marks
+    the contact before it sends the caller on."""
     profile, looked_up = None, False
+    attributes = {TRANSFERRED_ATTRIBUTE: "true"} if transferred else {}
     values = {}
 
     for name, reference in references.items():
@@ -259,8 +306,12 @@ def session_values(session, instance, references, language, caller):
 
         if reference == "$.CustomerEndpoint.Address":
             value = caller
-        elif reference.startswith("$.DataTables.") and reference.endswith(".language_name"):
-            value = language
+        elif reference.startswith(LANGUAGE_ROW_NAMESPACE):
+            column = reference.rsplit(".", 1)[-1]
+            # The language is what the terminal was told, also when the row could not be read.
+            value = language if column == "language_name" else (row or {}).get(column)
+        elif reference.startswith(ATTRIBUTE_NAMESPACE):
+            value = attributes.get(reference[len(ATTRIBUTE_NAMESPACE):])
         elif reference.startswith(PROFILE_NAMESPACE):
             if not looked_up:
                 profile, looked_up = profile_of(session, instance, caller), True
@@ -547,11 +598,13 @@ def try_agent(arguments, session=None):
     agent = find_agent(qconnect, assistant_id, arguments.experience, arguments.agent)
     arns = agent_arns(qconnect, assistant_id, agent)
 
-    def given_by_the_flow_of(experience):
-        """What the flow of an experience would give its agent on this call."""
-        references = flow_session_data(connect, instance["Id"], experience) if experience else DEFAULT_SESSION_DATA
+    def given_by_the_flow_of(experience, transferred=False):
+        """What the flow of an experience would give its agent on this call,
+        to a caller who called it or one another experience transferred."""
+        content = deployed_flow(connect, instance["Id"], experience) if experience else None
+        row = language_row(connect, instance["Id"], content, arguments.language)
 
-        return session_values(session, instance, references, arguments.language, arguments.caller)
+        return session_values(session, instance, flow_session_data(content), arguments.language, arguments.caller, row, transferred)
 
     session_data = given_by_the_flow_of(None if arguments.agent else arguments.experience)
     print(f"\nWhat the flow gives the agent: {', '.join(f'{name}={value}' for name, value in session_data.items())}")
@@ -603,8 +656,10 @@ def try_agent(arguments, session=None):
                     print(f"   the flow transfers the caller to {target['name']}, whose flow greets them")
 
                     # That flow looks the caller up again and sets its own
-                    # session data: a caller who has just signed up is known.
-                    theirs = given_by_the_flow_of(AGENT_NAME.match(target["name"])["experience"])
+                    # session data: a caller who has just signed up is known,
+                    # and the agent is told that the caller was transferred
+                    # and what its flow says to such a caller.
+                    theirs = given_by_the_flow_of(AGENT_NAME.match(target["name"])["experience"], transferred=True)
 
                     if theirs != session_data:
                         print(f"   and gives its agent: {', '.join(f'{name}={value}' for name, value in theirs.items())}")

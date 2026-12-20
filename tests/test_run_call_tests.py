@@ -420,8 +420,40 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
     assert any("last_call.py {caller} --days-ago 1 --set" in command for command in by_id["error_comes_back"]["before"])
     # Whether the last call reached the agents is read from the call itself, not guessed from what they did:
     # both agents of the call that comes back were given it, and a customer's first call has none.
-    assert by_id["error_comes_back"]["expect"]["given"] == {"FrontDoor": {"last_call": "ChargerDoctor"}, "ChargerDoctor": {"last_call": "E008"}}
-    assert by_id["charger_error"]["expect"]["given"] == {"ChargerDoctor": {"last_call": "(none)"}}
+    assert by_id["error_comes_back"]["expect"]["given"]["FrontDoor"]["last_call"] == "ChargerDoctor"
+    assert by_id["error_comes_back"]["expect"]["given"]["ChargerDoctor"]["last_call"] == "E008"
+    assert by_id["charger_error"]["expect"]["given"]["ChargerDoctor"]["last_call"] == "(none)"
+    # So is how each agent was told the caller reached it. The agent a caller is transferred to is told so, and is
+    # given the line its flow said to them; the agent a call begins with is told that nobody was before it.
+    arrived = {
+        (test["id"], agent): (told.get("transferred"), "transfer_prompt" in told, "welcome_prompt" in told)
+        for test in tests for agent, told in test["expect"]["given"].items() if "transferred" in told
+    }
+
+    assert arrived == {
+        ("charger_error", "FrontDoor"): ("(none)", False, True), ("charger_error", "ChargerDoctor"): ("true", True, False),
+        ("error_comes_back", "FrontDoor"): ("(none)", False, False), ("error_comes_back", "ChargerDoctor"): ("true", False, False),
+        ("how_to_question", "FrontDoor"): ("(none)", False, False), ("how_to_question", "CustomerSupport"): ("true", True, False),
+        ("no_caller_number", "CustomerSupport"): ("(none)", False, True),
+        ("safety_escalation", "CustomerSupport"): ("(none)", False, False),
+        ("sign_up", "SignUp"): ("(none)", False, True), ("sign_up", "FrontDoor"): ("true", True, False),
+    }
+    # Every agent that answers a call of the sample is checked: the first as one a call begins with, the next as one a caller is passed to.
+    for test in tests:
+        first, *others = test["expect"]["answered_by"]
+
+        assert test["expect"]["given"][first]["transferred"] == "(none)", test["id"]
+        assert all(test["expect"]["given"][agent]["transferred"] == "true" for agent in others), test["id"]
+
+    # The lines the tests look for are lines the language rows of the sample have.
+    rows = {path.parent.name: json.loads(path.read_text(encoding="utf-8")) for path in (script.TESTS_PATH.parent).glob("*/languages.json")}
+    folder = {"FrontDoor": "front_door", "ChargerDoctor": "charger_doctor", "CustomerSupport": "customer_support", "SignUp": "sign_up"}
+
+    for test in tests:
+        for agent, told in test["expect"]["given"].items():
+            for column in ("welcome_prompt", "transfer_prompt"):
+                if column in told:
+                    assert any(told[column].lower() in (row.get(column) or "").lower() for row in rows[folder[agent]].values()), (test["id"], agent)
     # The customer of the call that comes back does not know what was done, so an agent that names the restart read it,
     # and it checks the charger before it passes the customer on.
     assert "no sabes qué hicieron" in by_id["error_comes_back"]["goal"] and "reinici" not in by_id["error_comes_back"]["goal"]

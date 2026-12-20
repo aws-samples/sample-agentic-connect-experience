@@ -3,6 +3,7 @@
 import json
 import re
 import tempfile
+import textwrap
 from pathlib import Path
 
 import aws_cdk as cdk
@@ -26,10 +27,12 @@ from connect_pattern import (
 )
 from connect_pattern.agents import transfer_tool_name
 from connect_pattern.contact_flows import (
-    AGENTIC_VOICE_FLOW_PATH, add_call_memory, add_escalation_summary, check_block_names, profile_fields, render_flow_template,
-    say_last_words,
+    AGENTIC_VOICE_FLOW_PATH, DEFAULT_SESSION_DATA, add_call_memory, add_escalation_summary, check_block_names, profile_fields,
+    render_flow_template, say_last_words,
 )
 from connect_pattern.prompts import (
+    ARRIVAL,
+    ARRIVAL_VARIABLES,
     LAST_WORDS_GIVEN,
     LAST_WORDS_SPOKEN,
     NO_VALUE,
@@ -2825,9 +2828,65 @@ def test_voice_agent_prompt_has_the_shape_connect_expects():
     assert system.startswith("You are a support agent.")
     assert "{{$.toolConfigurationList}}" in system
     assert "- language_name: {{$.Custom.language_name}}" in system
+    # What every flow of the pattern sets, in the order it sets it.
+    assert [line.split(":")[0][2:] for line in system.splitlines() if "{{$.Custom." in line] == list(DEFAULT_SESSION_DATA)
     assert "1. Greet the customer.\n2. Call the tool with:\n   - customer_address: the value" in system
     assert "MUST be written entirely in <language_name>" in system
     assert prompt["messages"] == ["{{$.conversationHistory}}", {"role": "assistant", "content": "<message>"}]
+
+
+def test_voice_agent_prompt_tells_the_agent_how_the_customer_reached_it():
+    """The flow speaks to the caller before the agent does, and the agent
+    does not hear it. A caller who was transferred comes with a conversation
+    the agent was not part of. An agent that was told neither took the "yes"
+    that answered a transfer prompt for a wish to speak to a person, and said
+    of a transfer a colleague had made that it could not make it yet (seen on
+    calls)."""
+    yaml = pytest.importorskip("yaml")
+    arguments = dict(role="You take orders.", instructions=["Take the order."])
+    system = yaml.safe_load(voice_agent_prompt(**arguments))["system"]
+
+    assert ARRIVAL_VARIABLES == ("transferred", "welcome_prompt", "transfer_prompt") and system.count(ARRIVAL) == 1
+    # The agent is given what the section speaks of ...
+    assert all(f"- {name}: {{{{$.Custom.{name}}}}}" in system for name in ARRIVAL_VARIABLES)
+    # ... before its instructions, which can build on it.
+    assert system.index("</custom_variables>") < system.index("<arrival>") < system.index("</arrival>") < system.index("<instructions>")
+    # The line the flow said: not in the conversation, not the agent's, and which of the two it was.
+    assert "the contact center said one line to the customer, in a voice of its own. That line is not in the conversation, and it was not you" in ARRIVAL
+    assert "- When <transferred> is true, a colleague of another team answered the customer first and transferred them to you." in ARRIVAL
+    assert "what the colleague said and did is theirs, not yours. The customer was then told: <transfer_prompt>" in ARRIVAL
+    assert "- When <transferred> has no value, the call began with you, and the customer was told: <welcome_prompt>" in ARRIVAL
+    # What follows from it: no second greeting, no question asked twice, and the same form of address.
+    assert "What the customer says next answers that line." in ARRIVAL
+    assert "do NOT greet the customer again, and do NOT ask again what the line asked" in ARRIVAL
+    assert "Address the customer the way the line does, as formally or as informally." in ARRIVAL
+
+    # An agent that is not given all three is told nothing about them.
+    for given in (("language_name", "customer_address"), ("language_name", "transferred", "welcome_prompt")):
+        assert "<arrival>" not in voice_agent_prompt(**arguments, session_variables=given)
+
+
+def test_a_flow_tells_its_agent_how_the_caller_reached_it(orders_flow):
+    """With the session data: the mark a flow sets before it transfers a
+    caller, and the two lines of the language row of which the flow says
+    one."""
+    given = _action_by_id(orders_flow, "Update session data")["Parameters"]["LambdaInvocationAttributes"]
+
+    assert given == {**DEFAULT_SESSION_DATA, "_variables": ",".join(DEFAULT_SESSION_DATA)}
+    assert {name: given[name] for name in ARRIVAL_VARIABLES} == {
+        "transferred": "$.Attributes.transferred",
+        "welcome_prompt": "$.DataTables.LangConfig.welcome_prompt",
+        "transfer_prompt": "$.DataTables.LangConfig.transfer_prompt",
+    }
+    # They are what the flow itself goes by: the attribute it branches on, and the texts it says.
+    assert _action_by_id(orders_flow, "Check transfer")["Parameters"]["ComparisonValue"] == given["transferred"]
+    said = [action["Parameters"]["Text"] for action in orders_flow["Actions"] if action["Type"] == "MessageParticipant"]
+
+    assert given["welcome_prompt"] in said and given["transfer_prompt"] in said
+    # The language row is loaded with both lines before the session data is set.
+    loaded = _action(orders_flow, "EvaluateDataTableValues")["Parameters"]["Queries"][0]
+
+    assert loaded["QueryName"] == "LangConfig" and {"welcome_prompt", "transfer_prompt"} <= set(loaded["Attributes"])
 
 
 def test_voice_agent_prompt_can_leave_the_agent_free_to_say_nothing():
@@ -3138,10 +3197,14 @@ def test_sample_flows_give_their_agents_the_account_and_the_name_of_the_caller(s
         assert _action_by_id(flow, "Update session data")["Parameters"]["LambdaInvocationAttributes"] == {
             "language_name": "$.DataTables.LangConfig.language_name",
             "customer_address": "$.CustomerEndpoint.Address",
+            # How the caller reached the agent: what every flow of the pattern gives.
+            "transferred": "$.Attributes.transferred",
+            "welcome_prompt": "$.DataTables.LangConfig.welcome_prompt",
+            "transfer_prompt": "$.DataTables.LangConfig.transfer_prompt",
             "account_number": "$.Customer.AccountNumber",
             "customer_name": "$.Customer.FirstName",
             "last_call": "$.Customer.Attributes.LastContact",
-            "_variables": "language_name,customer_address,account_number,customer_name,last_call",
+            "_variables": "language_name,customer_address,transferred,welcome_prompt,transfer_prompt,account_number,customer_name,last_call",
         }, stack
 
     # The agents that use them are told about them, and what "(none)" means.
@@ -3187,9 +3250,10 @@ def test_the_sample_remembers_each_customers_last_call(sample):
     # a simulated customer who said "the same error as yesterday" was passed to a person unchecked.
     assert "Call it before anything else you do or decide about a charger, also when the customer says that a problem is back" in doctor
     # A customer who is transferred to it has just been asked whether to check the charger, by the flow: the agent does
-    # not see that question. It took the "yes" that answered it for wanting a person, and passed the customer on unchecked.
-    assert "the customer has just been asked whether you should check their charger now, a question you do not see" in doctor
-    assert 'a "yes" means that you check the charger (rule 2)' in doctor and "has NOT asked for a person" in doctor
+    # not hear that question. It took the "yes" that answered it for wanting a person, and passed the customer on unchecked.
+    # The prompt now has the question (<arrival>), and the rule says what a "yes" to it means.
+    assert "A customer who was transferred to you has been asked whether you should check their charger now (the line in <arrival>)" in doctor
+    assert 'a "yes" means that you check it (rule 2)' in doctor and "has NOT asked for a person" in doctor
     assert 'NEVER use "Escalate" before this tool has answered in this conversation, unless the customer asks for a person' in doctor
     assert "or there is a safety concern (rule 10)" in doctor
     assert "Read it once GET_CHARGER_STATUS has answered, and hold it against what the charger reports now" in doctor
@@ -3599,6 +3663,28 @@ def test_every_sample_agent_keeps_the_spoken_form_out_of_what_a_tool_is_given(sa
         assert with_last_words_given(text).count(BUT_LAST_WORDS) == 1, stack
 
 
+def test_every_sample_agent_is_told_how_the_customer_reached_it(sample):
+    """The prompts written by hand too, word for word as the builder writes
+    it. The rules of each agent no longer say what the flow said to the
+    customer: the prompt has the line itself."""
+    _, templates = sample
+
+    for stack in ["CustomerSupportStack", "ChargerDoctorStack", "TechnicianVisitStack", "FrontDoorStack", "SignUpStack"]:
+        (prompt,) = templates[stack].find_resources("AWS::Wisdom::AIPrompt").values()
+        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+        system = text.split("system: |\n", 1)[1].split("\nmessages:", 1)[0]
+
+        assert textwrap.dedent(system).count(ARRIVAL) == 1, stack
+        assert all(f"- {name}: {{{{$.Custom.{name}}}}}" in text for name in ARRIVAL_VARIABLES), stack
+        assert "A variable that reads (none) has no value in this conversation." in text, stack
+        assert text.index("</custom_variables>") < text.index("<arrival>") < text.index("<instructions>"), stack
+        # What the customer was told before the agent's turn is in <arrival>, and the first rule points there.
+        rules = text[text.index("<instructions>"):text.index("</instructions>")]
+
+        assert "<arrival>" in rules.splitlines()[1], stack
+        assert "has already been greeted" not in text and "a question you do not see" not in text, stack
+
+
 def test_every_sample_agent_says_its_last_words_itself(sample):
     """The sample runs on a model that takes a prompt which opens a spoken
     message, so its agents speak in every reply. The prompts written by hand
@@ -3632,10 +3718,12 @@ def test_every_sample_agent_says_its_last_words_itself(sample):
 
         assert turned.count(LAST_WORDS_GIVEN) == 1 and LAST_WORDS_SPOKEN not in turned and not opens_a_message(turned), stack
 
-    # Four of the five end calls with a goodbye, and say so in those words.
+    # Four of the five end calls with a goodbye, and say what one is: an agent ended a call on "You're welcome,
+    # glad I could help", which Connect's own judge of the call did not take for a goodbye (seen on a simulated call).
     goodbyes = [
         stack for stack in templates if stack != "AgenticConnectStack"
-        and 'use the "Complete" tool, with a goodbye of one short sentence as your last words' in _only(
+        and ('use the "Complete" tool, with a goodbye as your last words: one short sentence that takes leave of the customer, '
+             'such as "Goodbye, have a good day", and not only a "you\'re welcome"') in _only(
             templates[stack], "AWS::Wisdom::AIPrompt", lambda *_: True)[1]["Properties"]["TemplateConfiguration"][
                 "TextFullAIPromptEditTemplateConfiguration"]["Text"]
     ]

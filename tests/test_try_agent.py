@@ -143,6 +143,10 @@ def test_a_turn_is_run_the_way_a_call_runs_it(script, tmp_path, capsys):
     assert made["update_session_data"]["data"] == [
         {"key": "language_name", "value": {"stringValue": "Spanish"}},
         {"key": "customer_address", "value": {"stringValue": "+10000000000"}},
+        # How the caller reached the agent: this deployment has no flow to read it from.
+        {"key": "transferred", "value": {"stringValue": "(none)"}},
+        {"key": "welcome_prompt", "value": {"stringValue": "(none)"}},
+        {"key": "transfer_prompt", "value": {"stringValue": "(none)"}},
     ]
 
     sent = dict(made["send_message"])
@@ -817,10 +821,12 @@ FLOW_GIVES = {
 ANA = {"ProfileId": "p-1", "PhoneNumber": "+34600000001", "FirstName": "Ana", "AccountNumber": "40123456", "Attributes": {"Plan": "home"}}
 
 
-def _with_flows(script, tmp_path, replies, searches, *arguments, flows=("Orders", "Returns")):
+def _with_flows(script, tmp_path, replies, searches, *arguments, flows=("Orders", "Returns"), rows=None):
     """A run in a deployment whose experiences have a contact flow that sets
     ``FLOW_GIVES``. ``searches`` are the answers of the look-ups of the
-    caller's profile, in order (a list of profiles, or an error)."""
+    caller's profile, in order (a list of profiles, or an error). With
+    ``rows``, the language table of each experience, each flow sets what
+    every flow of the pattern sets instead."""
     flow = {"Actions": [
         {"Identifier": "Extract country code", "Type": "InvokeLambdaFunction", "Parameters": {
             "LambdaInvocationAttributes": {"supported_country_codes": "+1,+34", "fallback_country_code": "+1"}}},
@@ -832,6 +838,33 @@ def _with_flows(script, tmp_path, replies, searches, *arguments, flows=("Orders"
         {"Id": f"flow-{name}", "Name": name, "ContactFlowType": "CONTACT_FLOW"} for name in flows
     ]}
     connect["describe_contact_flow"] = {"ContactFlow": {"Id": "flow", "Content": json.dumps(flow)}}
+
+    if rows is not None:
+        # Each flow loads its language row from a table of its own, and sets what every flow of the pattern sets.
+        def content_of(ContactFlowId, **_):
+            experience = ContactFlowId[len("flow-"):]
+
+            return {"ContactFlow": {"Id": ContactFlowId, "Content": json.dumps({"Actions": [
+                {"Identifier": "Load lang config", "Type": "EvaluateDataTableValues", "Parameters": {"DataTableId": f"table-{experience}"}},
+                {"Identifier": "Update session data", "Type": "InvokeLambdaFunction", "Parameters": {
+                    "LambdaInvocationAttributes": {**script.DEFAULT_SESSION_DATA, "_variables": ",".join(script.DEFAULT_SESSION_DATA)}}},
+            ]})}}
+
+        def values_of(DataTableId, **_):
+            table = rows[DataTableId[len("table-"):]]
+
+            if isinstance(table, Exception):
+                raise table
+
+            # As the service lists a table: one value for each column of each row.
+            return {"Values": [
+                {"RecordId": f"record-{code}", "PrimaryValues": [{"AttributeName": "country_code", "Value": code}],
+                 "AttributeName": column, "ValueType": "TEXT", "Value": value}
+                for code, row in table.items() for column, value in row.items()
+            ]}
+
+        connect["describe_contact_flow"], connect["list_data_table_values"] = content_of, values_of
+
     searches = list(searches)
 
     def search(**_):
@@ -901,8 +934,71 @@ def test_a_profile_that_cannot_be_read_is_said_and_the_run_goes_on(script, tmp_p
 def test_an_experience_without_a_flow_gets_what_every_flow_gives(script, tmp_path):
     given, session, _ = _with_flows(script, tmp_path, [_reply("Hello.", status="READY", token=None)], [], "Hello", flows=("Returns",))
 
-    assert given == [{"language_name": "Spanish", "customer_address": "+10000000000"}]
+    assert given == [{
+        "language_name": "Spanish", "customer_address": "+10000000000",
+        # How the caller reached the agent: there is no flow to read the lines it says from.
+        "transferred": "(none)", "welcome_prompt": "(none)", "transfer_prompt": "(none)",
+    }]
     assert session.client("customer-profiles").calls == []
+
+
+ROWS = {
+    "Orders": {
+        "+1": {"language_name": "English", "welcome_prompt": "Welcome. What would you like to order?", "transfer_prompt": "You are through to orders."},
+        "+34": {"language_name": "Spanish", "welcome_prompt": "Bienvenido. ¿Qué desea pedir?", "transfer_prompt": "Le atiende el equipo de pedidos."},
+    },
+    "Returns": {
+        "+34": {"language_name": "Spanish", "welcome_prompt": "Bienvenido a devoluciones.", "transfer_prompt": "Le atiende devoluciones. ¿Qué desea devolver?"},
+    },
+}
+
+
+def test_the_agent_is_told_how_the_caller_reached_it(script, tmp_path, capsys):
+    """As its flow tells it: the line the flow says before the agent's turn,
+    from the row of the caller's language, and whether the caller comes from
+    another experience. The agent a caller is transferred to is told that
+    they were, and what its own flow says to such a caller."""
+    replies = [
+        _reply("Le paso con devoluciones."), _gives_back("TransferToReturns"),
+        _reply("Dígame qué desea devolver.", status="READY", token=None),
+    ]
+
+    given, session, _ = _with_flows(script, tmp_path, replies, [], "Quiero devolver una pizza", "Sí", rows=ROWS)
+
+    assert given == [
+        {"language_name": "Spanish", "customer_address": "+10000000000", "transferred": "(none)",
+         "welcome_prompt": "Bienvenido. ¿Qué desea pedir?", "transfer_prompt": "Le atiende el equipo de pedidos."},
+        {"language_name": "Spanish", "customer_address": "+10000000000", "transferred": "true",
+         "welcome_prompt": "Bienvenido a devoluciones.", "transfer_prompt": "Le atiende devoluciones. ¿Qué desea devolver?"},
+    ]
+    # Each flow's own table is read, whole.
+    read = [parameters for method, parameters in session.client("connect").calls if method == "list_data_table_values"]
+
+    assert [(one["InstanceId"], one["DataTableId"]) for one in read] == [(INSTANCE_ID, "table-Orders"), (INSTANCE_ID, "table-Returns")]
+    printed = capsys.readouterr().out
+    assert "welcome_prompt=Bienvenido. ¿Qué desea pedir?" in printed and "transferred=true" in printed
+
+
+def test_the_row_is_the_one_of_the_language_the_terminal_is_told(script, tmp_path):
+    reply = [_reply("Hello.", status="READY", token=None)]
+    given, _, _ = _with_flows(script, tmp_path, reply, [], "--language", "english", "Hello", rows=ROWS)
+
+    assert (given[0]["language_name"], given[0]["welcome_prompt"]) == ("english", "Welcome. What would you like to order?")
+    # A language the experience has no row for: the flow would have no such line to say.
+    given, _, _ = _with_flows(script, tmp_path, reply, [], "--language", "French", "Bonjour", rows=ROWS)
+
+    assert (given[0]["language_name"], given[0]["welcome_prompt"], given[0]["transfer_prompt"]) == ("French", "(none)", "(none)")
+
+
+def test_a_language_table_that_cannot_be_read_is_said_and_the_run_goes_on(script, tmp_path, capsys):
+    refused = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not allowed"}}, "ListDataTableValues")
+    given, _, written = _with_flows(
+        script, tmp_path, [_reply("Hello.", status="READY", token=None)], [], "Hello", rows={"Orders": refused, "Returns": {}})
+
+    assert given == [{"language_name": "Spanish", "customer_address": "+10000000000", "transferred": "(none)",
+                      "welcome_prompt": "(none)", "transfer_prompt": "(none)"}]
+    assert "the language table of the flow could not be read" in capsys.readouterr().out
+    assert written["latest/assistance"]["said"] == ["Hello"]
 
 
 def test_a_transferred_caller_is_looked_up_again_by_the_flow_they_are_transferred_to(script, tmp_path, capsys):

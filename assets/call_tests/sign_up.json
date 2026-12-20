@@ -35,6 +35,16 @@
       "Lucía",
       "gara"
     ],
+    "given": {
+      "SignUp": {
+        "transferred": "(none)",
+        "welcome_prompt": "su nombre y su apellido"
+      },
+      "FrontDoor": {
+        "transferred": "true",
+        "transfer_prompt": "Ya tiene su cuenta"
+      }
+    },
     "ended_by": "agent",
     "queued": false
   }

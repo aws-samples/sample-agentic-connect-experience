@@ -83,7 +83,7 @@ flowchart TD
     Lookup --> Voice[Set voice<br/>engine + voice ID from row]
     Voice --> Welcome[Play welcome_prompt<br/>from row]
     Welcome --> Session[FuncUpdateSessionData<br/>Lambda]
-    Session -->|"$.Custom.language_name<br/>$.Custom.customer_address"| GetInput
+    Session -->|"$.Custom.language_name<br/>$.Custom.customer_address<br/>$.Custom.transferred<br/>$.Custom.welcome_prompt<br/>$.Custom.transfer_prompt"| GetInput
 
     GetInput[Get customer input<br/>Lex QInConnectIntent] --> Assistant[Q in Connect Assistant]
     Assistant --> Agent[Orchestration AI Agent<br/>Claude Haiku 4.5]
@@ -99,6 +99,8 @@ flowchart TD
 ```
 
 The interaction loop between `Get customer input`, the Q in Connect assistant, and the orchestration agent runs once per customer utterance and keeps looping until the agent invokes one of the two `RETURN_TO_CONTROL` tools (`Complete` or `Escalate`) that hand control back to the contact flow. Those are the names Connect reserves for the two tools; an agent needs them under exactly these names to be handed a conversation by another agent.
+
+Before that loop starts, the flow says one line to the caller: the welcome prompt of the language row, or its transfer prompt for a caller whom another experience passed on. The agent does not hear it, and a caller who was passed on comes with a conversation the agent took no part in. So the flow tells the agent, as session variables: `transferred` (whether another experience sent the caller), and `welcome_prompt` and `transfer_prompt` (the two lines, of which the caller heard one). A prompt written by `voice_agent_prompt` explains them to the agent in a section of its own, `<arrival>`: which line the customer heard, that what came before is a colleague's, that the customer's next words answer the line, and that the agent addresses the customer the way the line does. An agent that was told none of this took the "yes" to a transfer prompt for a wish to speak to a person.
 
 An agent that has handed control back has no turn left to speak in, so what the customer hears last has to be said before that: a goodbye, or who they are being passed to and why. Who says it depends on the agent's prompt.
 
@@ -240,18 +242,21 @@ The sample app demonstrates the three combinations:
 
 ### Knowing who is calling: customer profiles
 
-Every flow looks the caller up in Customer Profiles by the number they are calling from, before anything is said. What it found can be given to the agent as session variables, next to the caller's language and number:
+Every flow looks the caller up in Customer Profiles by the number they are calling from, before anything is said. What it found can be given to the agent as session variables, next to what every flow gives its agent (the caller's language and number, and how the caller reached it):
 
 ```python
+from connect_pattern.contact_flows import DEFAULT_SESSION_DATA
+
+SESSION_DATA = {
+    **DEFAULT_SESSION_DATA,
+    "account_number": "$.Customer.AccountNumber",
+    "customer_name": "$.Customer.FirstName",
+}
+
 Experience(
     ...,
-    prompt=voice_agent_prompt(role=..., instructions=..., session_variables=("language_name", "customer_address", "account_number", "customer_name")),
-    session_data={
-        "language_name": "$.DataTables.LangConfig.language_name",
-        "customer_address": "$.CustomerEndpoint.Address",
-        "account_number": "$.Customer.AccountNumber",
-        "customer_name": "$.Customer.FirstName",
-    },
+    prompt=voice_agent_prompt(role=..., instructions=..., session_variables=tuple(SESSION_DATA)),
+    session_data=SESSION_DATA,
 )
 ```
 
@@ -391,7 +396,7 @@ That flow runs from its start, as for a new caller: it loads its own language ro
 "transfer_prompt": "You are through to charger diagnostics. Shall I check your charger now?",
 ```
 
-Write the transfer prompt as a question. On a call an agent cannot speak first: it answers what the caller says. The caller's "yes" is what the agent, who knows what they asked before, goes on from. A row without a transfer prompt uses its welcome prompt.
+Write the transfer prompt as a question. On a call an agent cannot speak first: it answers what the caller says. The caller's "yes" is what the agent, who knows what they asked before, goes on from. The agent is told that the caller was transferred and is given the question, so it knows what the "yes" answers (see [How a contact flows through the components](#how-a-contact-flows-through-the-components)). A row without a transfer prompt uses its welcome prompt.
 
 Nothing is added to the experiences callers are transferred to, and nothing has to be published: the other agent is reached through its own flow, like any caller reaches it. A transfer only goes forward. To send a caller back, give the other experience a transfer of its own.
 
@@ -667,7 +672,7 @@ orders = Experience(
 | `turn_taking` | no | How the bot listens in this experience, instead of the turn-taking of the voice profile |
 | `fallback_country_code` | no | The language row used when the caller's country has none, instead of the pattern's fallback |
 | `flow_template` | no | Your own contact flow template instead of the agentic voice flow |
-| `session_data` | no | `{{$.Custom.<name>}}` prompt variables and the flow values they take. Defaults to the caller's language and number. A value such as `"$.Customer.FirstName"` is a field of the caller's customer profile; a variable without a value reads `(none)`. See [Knowing who is calling](#knowing-who-is-calling-customer-profiles) |
+| `session_data` | no | `{{$.Custom.<name>}}` prompt variables and the flow values they take. Defaults to `DEFAULT_SESSION_DATA`: the caller's language and number, and how the caller reached the agent (`transferred`, `welcome_prompt`, `transfer_prompt`). Start a mapping of your own from it. A value such as `"$.Customer.FirstName"` is a field of the caller's customer profile; a variable without a value reads `(none)`. See [Knowing who is calling](#knowing-who-is-calling-customer-profiles) |
 | `flow_says_last_words` | no | Whether the tools that end the agent's part of a call take its last words to the customer, for the flow to say. By default they do when the agent's saved prompt does not end with the opening of a spoken message; `False` turns it off for an agent that is meant to end a call in silence |
 
 It exposes `agent`, `agent_version`, `security_profile`, `data_table` and `contact_flow`.
@@ -676,7 +681,7 @@ The agent, its prompt, its security profile and its tool gateways have names tha
 
 An experience cannot be renamed once it is deployed: the name of a tool gateway cannot be changed, so the update fails. Destroy the experience's stack and deploy it again under the new name.
 
-`voice_agent_prompt` writes the sections every voice agent needs (tool list, session variables, how to wrap what is spoken, an acknowledgment before each tool call, what its last words are before a tool that ends the conversation, which language to speak), so you only state the agent's role and its instructions. Pass `follow_caller_language=[...]` with the languages of a multilingual voice to make the agent follow the caller when they switch language. Pass `introduction=...` for an agent that other agents hand conversations to, so that it says who it is when it takes over (see [Passing callers to other experiences](#passing-callers-to-other-experiences)).
+`voice_agent_prompt` writes the sections every voice agent needs (tool list, session variables, how the customer reached the agent, how to wrap what is spoken, an acknowledgment before each tool call, what its last words are before a tool that ends the conversation, which language to speak), so you only state the agent's role and its instructions. Pass `follow_caller_language=[...]` with the languages of a multilingual voice to make the agent follow the caller when they switch language. Pass `introduction=...` for an agent that other agents hand conversations to, so that it says who it is when it takes over (see [Passing callers to other experiences](#passing-callers-to-other-experiences)).
 
 The prompt it writes ends with the opening of a spoken message, as the prompt templates of Connect do, so every reply of the agent starts with something said: before each tool, and as the agent ends its part of a call. Pass `message_prefill=False` to leave that out for an agent that must sometimes use a tool without a word.
 
@@ -899,7 +904,7 @@ python scripts/try_agent.py --contact last --experience ChargerDoctor "My charge
 python scripts/try_agent.py --contact last --experience FrontDoor "My charger shows an error" "Yes, please" "Yes, restart it" "No, thanks"
 ```
 
-It opens a session with the agent the way a contact flow does, sends each sentence the way the Lex bot sends what a caller says, and prints the agent's answers and every tool it called, with the result or the error of each. Several sentences are one conversation: each is said once the agent has answered the one before, which is how to reach a tool the agent only uses after the caller agrees. An agent can only run a tool in a session that has a contact, so `--contact last` puts the last call of the past 24 hours behind the session, and `--contact <id>` any other one. A call that has ended will do. A call that a [call test](#call-tests) placed will not: behind one of those an agent cannot run a tool ("Tool execution unavailable during validation"), so `--contact last` leaves them out. When the agent transfers the caller to another experience, the script says so and tells the next sentence to that experience's agent, in the same session, as its flow would. When several agents answered, through a transfer or a hand-off, the script lists them in order, and shows every tool with the agent that called it and every line with the agent that said it. The agent is given what the flow of its experience would give it: the script reads the session variables from the deployed flow and, for the ones that come from the caller's customer profile, looks up the profile of `--caller`. A number that has signed up is a customer in the terminal as on a call, and any other number has no account. The script creates a session and messages in the assistant, and nothing else; what an agent's tools do, they do (signing up creates an account).
+It opens a session with the agent the way a contact flow does, sends each sentence the way the Lex bot sends what a caller says, and prints the agent's answers and every tool it called, with the result or the error of each. Several sentences are one conversation: each is said once the agent has answered the one before, which is how to reach a tool the agent only uses after the caller agrees. An agent can only run a tool in a session that has a contact, so `--contact last` puts the last call of the past 24 hours behind the session, and `--contact <id>` any other one. A call that has ended will do. A call that a [call test](#call-tests) placed will not: behind one of those an agent cannot run a tool ("Tool execution unavailable during validation"), so `--contact last` leaves them out. When the agent transfers the caller to another experience, the script says so and tells the next sentence to that experience's agent, in the same session, as its flow would. When several agents answered, through a transfer or a hand-off, the script lists them in order, and shows every tool with the agent that called it and every line with the agent that said it. The agent is given what the flow of its experience would give it: the script reads the session variables from the deployed flow and, for the ones that come from the caller's customer profile, looks up the profile of `--caller`. A number that has signed up is a customer in the terminal as on a call, and any other number has no account. The lines the flow says to a caller are read from the experience's language table, from the row of `--language` (Spanish unless you say otherwise), and an agent the caller is transferred to is told that they were. The script creates a session and messages in the assistant, and nothing else; what an agent's tools do, they do (signing up creates an account).
 
 A tool call that fails with "Target entity not found" means Connect found no security profile for the agent. The profile has to be on the agent's ARN without a qualifier, which is where the constructs put it; `diagnose_call.py` shows where it is.
 
