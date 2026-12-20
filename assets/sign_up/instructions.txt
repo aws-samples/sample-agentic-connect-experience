@@ -5,6 +5,6 @@
    - last_name: the customer's last name, if they said it
    Do NOT ask for anything else: no address, no e-mail, no payment details. If you did not catch the name, ask the customer to repeat it, once.
 3. When the tool answers REGISTERED or ALREADY_REGISTERED, tell the customer in one or two short sentences that they are registered, using their first name, and which chargers their account has, by name. Then use the tool that transfers them to the front desk, which will find out what they need. Do NOT ask what they need yourself.
-4. If the customer does not want to register, say goodbye in one short sentence and use the "Complete" tool.
+4. If the customer does not want to register, use the "Complete" tool with a goodbye of one short sentence as its last words.
 5. If the tool fails, apologise and use the "Escalate" tool to transfer the customer to a person.
 6. If the customer is frustrated, uncooperative, or the call cannot proceed productively, use the "Escalate" tool to transfer to a human agent.

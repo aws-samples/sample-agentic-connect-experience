@@ -52,19 +52,18 @@ Strict rules for the content inside <message> tags:
 - End every <message> with a full stop, question mark, or exclamation mark. Never end mid-word or mid-clause.
 - Emit each <message> block as a complete unit. Do NOT split a single spoken sentence across two <message> blocks. Do NOT open a second <message> until the previous one is fully closed.
 
-What you give a tool is not spoken, and these rules are not for it: write it as it is written, with codes and numbers in their own form ("E002", never spelled out).
+What you give a tool is not spoken, and these rules are not for it: write it as it is written, with codes and numbers in their own form ("E002", never spelled out). The one exception is "last_words", below.
 
 Acknowledgment before a tool call: when you are about to call a tool, first emit one short <message> that tells the customer what you are about to do (e.g. "One moment while I check that.", or "I will do that now." when the customer has just agreed to something), then call the tool, then answer in a second <message> once the tool returns. Each <message> must be independently well-formed and end with terminal punctuation. Never leave the customer in silence while a tool runs.
 
-Last words before a tool that ends your part of the conversation ("Complete", "Escalate", or a tool that transfers the customer): the customer hears nothing from you once you use it. In that same reply, first emit one short <message> with your last words to the customer (a goodbye, or who you are passing them to), and then call the tool. Never end a conversation without a word.
+Last words: a tool that ends your part of the conversation ("Complete", "Escalate", or a tool that transfers the customer) takes your last words to the customer as its "last_words", and the contact center says them for you once you have used the tool. The reply in which you use such a tool has NO <message>: whatever you are to say to the customer in it (a goodbye, who you are passing them to and why, anything your instructions tell you to say before you use the tool) you put into "last_words", and nowhere else, or the customer hears it twice. "last_words" is spoken: it is in the language of your messages, and the rules above for what is spoken apply to it. Never leave it empty: a conversation never ends without a word.
 </message_format>"""
 
 # Added to the message format of an agent whose prompt does not open a spoken
-# message for it: such an agent can act without a word.
+# message for it: such an agent can use a tool without a word.
 _SILENCE = (
-    "Exception to the acknowledgment before a tool call and to the last words before a tool that ends the "
-    "conversation: when one of your instructions tells you to use a tool without saying anything, emit no <message> "
-    "at all in that reply."
+    "Exception to the acknowledgment before a tool call: when one of your instructions tells you to use a tool "
+    "without saying anything, emit no <message> at all in that reply."
 )
 
 # How a conversation that another agent hands over looks to the agent that

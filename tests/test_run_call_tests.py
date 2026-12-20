@@ -57,9 +57,10 @@ def _spans(*turns):
         at = NOW + datetime.timedelta(seconds=number)
         common = {"assistantId": ASSISTANT_ID, "sessionId": SESSION_ID, "startTimestamp": at, "endTimestamp": at,
                   "status": "OK", "requestId": f"request-{number}"}
+        # A tool is ("tool", name) or ("tool", name, what the agent gave it). A trace keeps that as JSON text.
         values = [
             {"text": {"value": one}} if isinstance(one, str)
-            else {"toolUse": {"toolUseId": f"use-{number}", "name": one[1], "arguments": {}}}
+            else {"toolUse": {"toolUseId": f"use-{number}", "name": one[1], "arguments": json.dumps(one[2]) if len(one) > 2 else {}}}
             for one in written
         ]
         spans += [
@@ -461,9 +462,9 @@ def test_what_the_agents_did_is_read_from_the_trace_of_the_call(script):
         "given": {"Desk": {}, "Orders": {}},
         "said": [{"agent": "Desk", "text": "Le paso con pedidos."}],
         "tools": [
-            {"agent": "Desk", "tool": "TransferToOrders", "spoke": True},
-            {"agent": "Orders", "tool": "PLACE_ORDER", "spoke": False},
-            {"agent": "Orders", "tool": "Complete", "spoke": False},
+            {"agent": "Desk", "tool": "TransferToOrders", "spoke": True, "last_words": ""},
+            {"agent": "Orders", "tool": "PLACE_ORDER", "spoke": False, "last_words": ""},
+            {"agent": "Orders", "tool": "Complete", "spoke": False, "last_words": ""},
         ],
     }
 
@@ -538,6 +539,72 @@ def test_what_the_flows_kept_on_the_contact_is_read_with_the_call(script, tmp_pa
     assert results["pizza"]["happened"]["attributes"] == {"country_code": "+1"} and results["pizza"]["happened"]["tools"] == []
 
 
+# A call whose agents leave their last words to the flow: nothing is said in
+# the reply that uses a tool that ends the agent's part.
+FLOW_SPEAKS = _spans(
+    ("DeskAgent-0a1b2c3d", ("tool", "TransferToOrders", {"last_words": "Claro, Ana. Le paso con pedidos.", "reason": "Wants a pizza."})),
+    ("OrdersAgent-0a1b2c3d", "Un momento, anoto su pedido.", ("tool", PLACE_ORDER, {"pizza": "margarita"})),
+    ("OrdersAgent-0a1b2c3d", "Su pizza está en camino. ¿Algo más?"),
+    ("OrdersAgent-0a1b2c3d", ("tool", "Complete", {"last_words": " Gracias por llamar, hasta pronto. ", "reason": "Order placed."})),
+)
+
+
+def test_the_last_words_an_agent_gives_a_tool_are_among_what_was_said(script):
+    """The flow says them, as the last thing the customer hears from the agent."""
+    happened = script.what_happened(FLOW_SPEAKS, {PLACE_ORDER: "PLACE_ORDER"})
+
+    assert happened["tools"] == [
+        {"agent": "Desk", "tool": "TransferToOrders", "spoke": False, "last_words": "Claro, Ana. Le paso con pedidos."},
+        {"agent": "Orders", "tool": "PLACE_ORDER", "spoke": True, "last_words": ""},
+        {"agent": "Orders", "tool": "Complete", "spoke": False, "last_words": "Gracias por llamar, hasta pronto."},
+    ]
+    # In the order the customer hears them, and marked as said by the flow.
+    assert happened["said"] == [
+        {"agent": "Desk", "text": "Claro, Ana. Le paso con pedidos.", "said_by": "the flow"},
+        {"agent": "Orders", "text": "Un momento, anoto su pedido."},
+        {"agent": "Orders", "text": "Su pizza está en camino. ¿Algo más?"},
+        {"agent": "Orders", "text": "Gracias por llamar, hasta pronto.", "said_by": "the flow"},
+    ]
+
+
+# A call whose desk agent says that it passes the customer on and gives the
+# tool much the same words: the customer hears it from the agent and then from
+# the flow (heard on calls, in about half of the endings).
+SAID_TWICE = _spans(
+    ("DeskAgent-0a1b2c3d", "Claro, Ana. Le paso con pedidos.",
+     ("tool", "TransferToOrders", {"last_words": "Le paso con el equipo de pedidos.", "reason": "Wants a pizza."})),
+) + FLOW_SPEAKS[2:]
+
+
+def test_a_test_can_ask_that_no_agent_speaks_in_a_reply_in_which_it_gives_a_tool_last_words(script):
+    def check(spans, expect):
+        happened = {**script.what_happened(spans, {PLACE_ORDER: "PLACE_ORDER"}), "attributes": {}}
+        found = [one for one in script.checks_of({"expect": {"outcome": False, **expect}}, "PASSED", [], {}, happened)
+                 if one["check"] == "last words are said once"]
+
+        return found[0] if found else None
+
+    assert check(FLOW_SPEAKS, {"last_words_once": True}) == {
+        "check": "last words are said once", "passed": True, "seen": "no agent spoke in a reply in which it gave a tool its last words"}
+    assert check(SAID_TWICE, {"last_words_once": True}) == {
+        "check": "last words are said once", "passed": False,
+        "seen": "Desk spoke in the reply in which it gave TransferToOrders its last words: the customer heard both"}
+    # Speaking before a tool that takes no last words is what an agent is to do.
+    assert check(GOOD_CALL, {"last_words_once": True})["passed"] is True
+    # Only a test that asks for it gets the check: agents do it too often for every test to fail on it.
+    assert check(SAID_TWICE, {}) is None and check(SAID_TWICE, {"last_words_once": False}) is None
+    assert script.problems_of({**TEST, "expect": {"last_words_once": True}}) == []
+
+
+@pytest.mark.parametrize("arguments, inputs", [
+    ('{"last_words": "Adiós.", "reason": "Done."}', {"last_words": "Adiós.", "reason": "Done."}),
+    ({"last_words": "Adiós."}, {"last_words": "Adiós."}),
+    ("not JSON", {}), ('["a list"]', {}), (None, {}), ("", {}),
+])
+def test_what_an_agent_gave_a_tool_is_read_from_the_trace_as_text_or_as_an_object(script, arguments, inputs):
+    assert script.inputs_of({"name": "Complete", **({"arguments": arguments} if arguments is not None else {})}) == inputs
+
+
 def test_a_tool_is_called_what_its_authors_called_it(script):
     assert script.name_of({"toolName": PLACE_ORDER, "toolId": "gateway_orders-gw-1a2b3c__PLACE_ORDER"}) == "PLACE_ORDER"
     assert script.name_of({"toolName": "Retrieve", "toolId": "aws_service__qconnect_Retrieve"}) == "Retrieve"
@@ -576,6 +643,12 @@ SILENT_END = _spans(
     ({"never_uses": ["CANCEL_ORDER"]}, {}, {"spans": _spans(("OrdersAgent-0a1b2c3d", "Anulado.", ("tool", "Cancel_Order")))}),
     # The call that ended without a goodbye.
     ({"speaks_before": ["Complete"]}, {}, {"spans": SILENT_END}),
+    # Last words given to the tool are a word: the flow says them. Empty ones are not.
+    ({"speaks_before": ["TransferToOrders", "Complete"]}, {"spans": FLOW_SPEAKS},
+     {"spans": _spans(("OrdersAgent-0a1b2c3d", ("tool", "Complete", {"last_words": "  ", "reason": "Done."})))}),
+    # And they are heard: what an agent says through the flow counts as said.
+    ({"says": ["hasta pronto", "Ana"]}, {"spans": FLOW_SPEAKS}, {"spans": FLOW_SPEAKS[:6]}),
+    ({"never_says": ["hasta pronto"]}, {"spans": FLOW_SPEAKS[:6]}, {"spans": FLOW_SPEAKS}),
     # A tool that was never used was not spoken before either.
     ({"speaks_before": ["PLACE_ORDER"]}, {}, {"spans": GOOD_CALL[:2]}),
     ({"says": ["ana"]}, {}, {"spans": GOOD_CALL[2:]}),
@@ -662,7 +735,7 @@ def test_a_call_test_is_created_run_read_checked_and_deleted(script, tmp_path, c
 
     assert result["passed"] is True and result["status"] == "PASSED" and result["contact_id"] == CONTACT
     assert [check["passed"] for check in result["checks"]] == [True] * 9
-    assert result["happened"]["tools"][1] == {"agent": "Orders", "tool": "PLACE_ORDER", "spoke": True}
+    assert result["happened"]["tools"][1] == {"agent": "Orders", "tool": "PLACE_ORDER", "spoke": True, "last_words": ""}
     assert [command["ended_with"] for command in result["commands"]] == [0, 0]
     assert written["pizza"]["checks"] == result["checks"] and len(written["pizza"]["records"]) == 6
 

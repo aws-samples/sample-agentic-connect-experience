@@ -47,6 +47,12 @@ DEFAULT_SESSION_DATA = {
 TOOL_ATTRIBUTE = "$.Lex.SessionAttributes.Tool"
 TOOL_INPUT_NAMESPACE = "$.Lex.SessionAttributes."
 
+# The input of a tool that gives the contact back in which the agent writes
+# what the customer hears last, and where a flow finds it. The flow says it:
+# an agent that has given the call back has no turn left to speak in.
+LAST_WORDS = "last_words"
+LAST_WORDS_ATTRIBUTE = TOOL_INPUT_NAMESPACE + LAST_WORDS
+
 # Where a flow finds the attributes of its contact. The flow that shows the
 # escalation summary runs for a contact of its own, which Connect gives a
 # copy of the attributes of the call.
@@ -108,6 +114,65 @@ def render_flow_template(template: str, values: Mapping[str, Union[str, Mapping[
         )
 
     return content
+
+
+def say_last_words(content: str) -> str:
+    """Make a rendered flow say the last words of its agent.
+
+    An agent ends its part of a call with a tool: the one that ends the
+    call, the one that passes the caller to a person, or one that transfers
+    them to another experience. Each takes the agent's last words to the
+    customer. Before the flow looks at which tool it was, it says them, in
+    the voice the agent spoke with. Then it goes on as it did, and it goes
+    on the same when there is nothing to say or it cannot be said.
+
+    The agent could say them itself, in the reply in which it uses the tool,
+    and was told to. It did not always: a call ended without a goodbye, and a
+    caller was put in a queue without a word (seen on calls). What the flow
+    says, it says every time.
+    """
+    flow = json.loads(content)
+    checks = [
+        action for action in flow["Actions"]
+        if action["Type"] == "Compare" and action["Parameters"].get("ComparisonValue") == TOOL_ATTRIBUTE
+    ]
+
+    if len(checks) != 1:
+        raise ValueError(
+            f"A flow needs one block that branches on {TOOL_ATTRIBUTE}, where it says the agent's last words; "
+            f"the contact flow template has {len(checks)}."
+        )
+
+    check, name = checks[0]["Identifier"], "Say the last words"
+
+    # Whatever led to the branch leads to the last words now.
+    for action in flow["Actions"]:
+        transitions = action.get("Transitions") or {}
+
+        if transitions.get("NextAction") == check:
+            transitions["NextAction"] = name
+
+        for kind in ("Conditions", "Errors"):
+            for branch in transitions.get(kind) or []:
+                if branch["NextAction"] == check:
+                    branch["NextAction"] = name
+
+    flow["Actions"].append({
+        "Parameters": {"SkipWhenDTMFBufferEnabled": "false", "Text": LAST_WORDS_ATTRIBUTE},
+        "Identifier": name,
+        "Type": "MessageParticipant",
+        "Transitions": {"NextAction": check, "Errors": [{"NextAction": check, "ErrorType": "NoMatchingError"}]},
+    })
+    metadata = flow.setdefault("Metadata", {}).setdefault("ActionMetadata", {})
+    place = metadata.get(check, {}).get("position", {"x": 0, "y": 0})
+    metadata[name] = {
+        "position": {"x": place["x"] - 290, "y": place["y"] + 260},
+        "isFriendlyName": True,
+        "parameters": {"Text": {"useDynamic": True}},
+        "useDynamic": True,
+    }
+
+    return json.dumps(flow, indent=2, ensure_ascii=False)
 
 
 def add_transfers(content: str, transfers: Sequence[Tuple[str, str, str]]) -> str:

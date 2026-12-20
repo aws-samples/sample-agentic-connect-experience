@@ -18,6 +18,7 @@ from test_diagnose_call import (
     AGENT_ID,
     ASSISTANT_ARN,
     ASSISTANT_ID,
+    INSTANCE_ID,
     NOW,
     SESSION_ID,
     SYSTEM_AGENT_ID,
@@ -258,6 +259,56 @@ def test_a_contact_can_be_put_behind_the_session(script, tmp_path, capsys):
     (created,) = [parameters for method, parameters in calls if method == "create_session"]
 
     assert "contactArn" not in created
+
+
+def _calls_of_today(*calls):
+    """Connect with these calls, the latest first: (ID, channel, what made it)."""
+    connect = _connect_answers()
+    # How Connect marks a contact that one of its call tests placed, as seen in an account.
+    marks = {"a call test": {"connect:ValidationTestType": {"ValueString": "EXPERIENCE_VALIDATION"}}, "a person": {}}
+    connect["search_contacts"] = {"Contacts": [
+        {"Id": contact_id, "Channel": channel, "InitiationMethod": "INBOUND", "InitiationTimestamp": NOW} for contact_id, channel, _ in calls]}
+    connect["describe_contact"] = lambda ContactId, **_: {"Contact": {
+        "Id": ContactId, "InitiationTimestamp": NOW,
+        "SegmentAttributes": {"connect:Direction": {"ValueString": "INBOUND"}, **marks[{c[0]: c[2] for c in calls}[ContactId]]}}}
+
+    return connect
+
+
+def test_the_last_call_is_not_one_that_a_call_test_placed(script):
+    """Behind a contact of a call test an agent cannot run a tool: seen in an
+    account as "Tool execution unavailable during validation."."""
+    session = StandInSession(connect=_calls_of_today(
+        ("chat", "CHAT", "a person"), ("test-2", "VOICE", "a call test"), ("test-1", "VOICE", "a call test"),
+        ("mine", "VOICE", "a person"), ("older", "VOICE", "a person"),
+    ))
+    connect = session.client("connect")
+
+    assert script.last_call(connect, INSTANCE_ID) == "mine"
+    # It reads each call until it finds one, and no further.
+    assert [parameters["ContactId"] for method, parameters in connect.calls if method == "describe_contact"] == ["test-2", "test-1", "mine"]
+    # The calls of the last day, the latest first.
+    (search,) = [parameters for method, parameters in connect.calls if method == "search_contacts"]
+
+    assert search["Sort"] == {"FieldName": "INITIATION_TIMESTAMP", "Order": "DESCENDING"}
+    assert search["TimeRange"]["Type"] == "INITIATION_TIMESTAMP"
+    assert search["TimeRange"]["EndTime"] - search["TimeRange"]["StartTime"] == datetime.timedelta(hours=24)
+
+
+def test_a_search_that_says_what_placed_a_call_is_believed(script):
+    connect = _calls_of_today(("test", "VOICE", "a call test"), ("mine", "VOICE", "a person"))
+    connect["search_contacts"]["Contacts"][0]["SegmentAttributes"] = {"connect:ValidationTestType": {"ValueString": "FLOW_VALIDATION"}}
+    client = StandInSession(connect=connect).client("connect")
+
+    assert script.last_call(client, INSTANCE_ID) == "mine"
+    assert [parameters["ContactId"] for method, parameters in client.calls if method == "describe_contact"] == ["mine"]
+
+
+def test_with_only_calls_of_call_tests_there_is_no_call_to_put_behind_the_session(script):
+    session = StandInSession(connect=_calls_of_today(("test", "VOICE", "a call test"), ("chat", "CHAT", "a person")))
+
+    with pytest.raises(SystemExit, match="No call in the last 24 hours to put behind the session, other than the ones call tests placed"):
+        script.last_call(session.client("connect"), INSTANCE_ID)
 
 
 def test_any_agent_of_the_assistant_can_be_talked_to_by_name(script, tmp_path, capsys):
@@ -608,21 +659,43 @@ def test_the_trace_of_a_handed_over_conversation_is_read_until_it_stops_growing(
 RETURNS = AGENT.replace(AGENT_ID, "99999999-9999-9999-9999-999999999999")
 
 
-def _gives_back(tool, reason="The customer wants to return a pizza."):
+def _gives_back(tool, reason="The customer wants to return a pizza.", last_words=None):
     """The reply that ends an agent's part of a conversation, as the service
     sends it (the shape of a real one): the tool and what was passed with it
     are session data, which the Lex bot hands to the contact flow."""
     # The real one has the type END_TEXT, which the API model of boto3 does not list.
     reply = _reply("...", status="CLOSED", token=None)
     reply["conversationState"]["reason"] = "SUCCESS"
+    inputs = {"reason": reason, **({"last_words": last_words} if last_words is not None else {})}
     reply["conversationSessionData"] = [
         {"key": "Tool", "value": {"stringValue": tool}},
         {"key": "ToolUseId", "value": {"stringValue": "tooluse_1"}},
-        {"key": "ToolInput", "value": {"stringValue": json.dumps({"reason": reason})}},
-        {"key": "reason", "value": {"stringValue": reason}},
+        {"key": "ToolInput", "value": {"stringValue": json.dumps(inputs)}},
+        *({"key": name, "value": {"stringValue": value}} for name, value in inputs.items()),
     ]
 
     return reply
+
+
+def test_the_last_words_an_agent_leaves_for_the_flow_are_shown(script, tmp_path, capsys):
+    """On a call the flow says them. In the terminal they are what the caller would hear last."""
+    replies = [_reply("It is on its way."), _gives_back("Complete", "The order was placed.", last_words="Gracias por llamar, hasta pronto.")]
+
+    _try(script, tmp_path, _qconnect_answers(replies), "Thanks, that is all")
+    printed = capsys.readouterr().out
+
+    assert "agent gives the call back with Complete: The order was placed." in printed
+    assert "the flow says: Gracias por llamar, hasta pronto." in printed and "no last words" not in printed
+
+
+@pytest.mark.parametrize("last_words", [None, "   "])
+def test_a_call_given_back_without_last_words_is_said(script, tmp_path, capsys, last_words):
+    replies = [_gives_back("Escalate", "The customer wants a person.", last_words=last_words)]
+
+    _try(script, tmp_path, _qconnect_answers(replies), "I want a person")
+    printed = capsys.readouterr().out
+
+    assert "!! it gave the tool no last words: the caller hears nothing before the flow goes on" in printed and "the flow says" not in printed
 
 
 def test_a_transfer_is_followed_to_the_agent_of_the_other_experience(script, tmp_path, capsys):

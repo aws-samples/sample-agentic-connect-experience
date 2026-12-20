@@ -48,9 +48,14 @@ call was about is checked by the script itself, which reads the call as
 - ``answered_by``    the experiences whose agents answered, in order
 - ``uses``           tools that were used, in this order (others may come between)
 - ``never_uses``     tools that were not used
-- ``speaks_before``  tools that were never used without a word in the same reply
-- ``says``           words an agent said (as it wrote them, not as they were heard)
+- ``speaks_before``  tools that were never used without a word: a spoken message in the same
+                     reply, or, for a tool that ends the agent's part of the call, the last
+                     words the agent gave it, which the flow says
+- ``says``           words an agent said or gave a tool as its last words (as it wrote them,
+                     not as they were heard)
 - ``never_says``     words no agent said
+- ``last_words_once`` true: no agent spoke in the reply in which it gave a tool its last
+                     words. The flow says those, so the customer would hear both
 - ``given``          what an agent was told about the caller: {"ChargerDoctor": {"last_call": "E008"}}
                      holds when the session variable ``last_call`` of that agent had "E008" in it
 - ``contact_attributes``  what the flows kept on the contact, such as what the person who takes an
@@ -121,8 +126,8 @@ DEFAULT_OUTCOME = (
 )
 CUSTOMER = {"language": "en-US", "voice": "Joanna", "engine": "NEURAL", "style": "CONCISE", "mood": "NEUTRAL",
             "cooperation": "COOPERATIVE", "background": None}
-EXPECT = {"outcome", "answered_by", "uses", "never_uses", "speaks_before", "says", "never_says", "given", "contact_attributes",
-          "ended_by", "queued"}
+EXPECT = {"outcome", "answered_by", "uses", "never_uses", "speaks_before", "says", "never_says", "last_words_once", "given",
+          "contact_attributes", "ended_by", "queued"}
 ENDED_BY = {"agent": "CONTACT_FLOW_DISCONNECT", "caller": "CUSTOMER_DISCONNECT"}
 MAX_TURNS = 12
 
@@ -407,10 +412,31 @@ def given_to(span):
     return {name: value.strip() for name, value in _VARIABLE.findall(variables[1])} if variables else {}
 
 
+# The input of a tool that ends an agent's part of a call in which the agent
+# writes its last words to the customer. The flow says them
+# (connect_pattern/contact_flows.py).
+LAST_WORDS = "last_words"
+
+
+def inputs_of(tool_use):
+    """What an agent gave a tool. A trace keeps it as JSON text."""
+    arguments = tool_use.get("arguments")
+
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return {}
+
+    return arguments if isinstance(arguments, dict) else {}
+
+
 def what_happened(spans, names):
     """What the agents did on a call, from its trace: who answered, what each
     was given by its flow, what was said, and which tools were used, each
-    with whether the agent spoke in the reply it used the tool in."""
+    with whether the agent spoke in the reply it used the tool in and the
+    last words it gave the tool. Last words are said to the customer, by the
+    flow: they are among what was said."""
     said, tools, given = [], [], {}
 
     for span in spans:
@@ -432,7 +458,11 @@ def what_happened(spans, names):
                     said.append({"agent": agent, "text": text})
                 elif "toolUse" in value:
                     name = value["toolUse"].get("name", "?")
-                    tools.append({"agent": agent, "tool": names.get(name, name), "spoke": spoke})
+                    last_words = str(inputs_of(value["toolUse"]).get(LAST_WORDS) or "").strip()
+                    tools.append({"agent": agent, "tool": names.get(name, name), "spoke": spoke, "last_words": last_words})
+
+                    if last_words:
+                        said.append({"agent": agent, "text": last_words, "said_by": "the flow"})
 
     return {
         "answered_by": [experience_of(name) for name in terminal.who_answered(spans)],
@@ -520,11 +550,22 @@ def checks_of(test, status, records, contact, happened):
         checks.append((f"never uses {tool}", not any(_same(tool, one) for one in used), f"used {', '.join(used) or 'no tool'}"))
 
     for tool in expect.get("speaks_before", []):
-        silent = [use for use in happened["tools"] if _same(tool, use["tool"]) and not use["spoke"]]
+        silent = [use for use in happened["tools"] if _same(tool, use["tool"]) and not use["spoke"] and not use.get("last_words")]
         times = sum(_same(tool, use["tool"]) for use in happened["tools"])
         checks.append((
             f"speaks before {tool}", bool(times) and not silent,
             f"{tool} was used {times} times, {len(silent)} of them without a word" if times else f"{tool} was not used",
+        ))
+
+    if expect.get("last_words_once"):
+        # The flow says the last words an agent gives a tool. An agent that
+        # also spoke in that reply has the customer hear both: often the same
+        # thing twice, in other words.
+        twice = [f"{use['agent']} spoke in the reply in which it gave {use['tool']} its last words"
+                 for use in happened["tools"] if use.get("last_words") and use["spoke"]]
+        checks.append((
+            "last words are said once", not twice,
+            "; ".join(twice) + ": the customer heard both" if twice else "no agent spoke in a reply in which it gave a tool its last words",
         ))
 
     for words in expect.get("says", []):

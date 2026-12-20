@@ -72,6 +72,7 @@ from .contact_flows import (
     content_fingerprint,
     profile_fields,
     render_flow_template,
+    say_last_words,
 )
 from .data_tables import create_language_table
 from .instance import deployment_id
@@ -535,7 +536,8 @@ class Experience(Construct):
         the template: they are added to the rendered flow, one for each of
         ``transfers`` (see ``contact_flows.add_transfers``). So is the branch
         that hands the callers the experience knows to another one
-        (``contact_flows.add_known_callers``), the blocks that write down how
+        (``contact_flows.add_known_callers``), the block that says the
+        agent's last words (``contact_flows.say_last_words``), the blocks that write down how
         a call ended (``contact_flows.add_call_memory``) and the ones that
         keep what the agent said of a call it passes to a person
         (``contact_flows.add_escalation_summary``).
@@ -596,6 +598,9 @@ class Experience(Construct):
 
         content = render_flow_template(template, values)
         of_the_template = block_names(content)
+        # Whichever tool the agent gives the call back with, the flow first
+        # says the last words the agent gave that tool.
+        content = say_last_words(content)
 
         if self.transfers:
             content = add_transfers(content, [

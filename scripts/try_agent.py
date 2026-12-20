@@ -62,7 +62,9 @@ ones AWS ships (``SelfServiceOrchestratorChat``…), which is a way to tell
 ``--contact`` puts a contact behind the session, as a call has one: the ID of
 a contact, or ``last`` for the last call. Without a contact an agent cannot
 run a tool at all ("ContactARN not found in session"); with a finished one it
-can be seen how far a tool call gets.
+can be seen how far a tool call gets. ``last`` leaves out the calls that call
+tests placed (scripts/run_call_tests.py): behind one of those an agent cannot
+run a tool either ("Tool execution unavailable during validation").
 
 It creates a session and messages in the assistant, and nothing else.
 """
@@ -106,6 +108,16 @@ DEFAULT_SESSION_DATA = {
 # found, and what a variable reads when the flow has no value for it.
 PROFILE_NAMESPACE = "$.Customer."
 NO_VALUE = "(none)"
+
+# The input of a tool that gives the call back in which the agent writes its
+# last words to the caller, for the flow to say (connect_pattern/contact_flows.py).
+LAST_WORDS = "last_words"
+
+# How Connect marks a contact that one of its call tests placed (Testing and
+# simulation): a segment attribute of the contact. An agent cannot run a tool
+# in a session that has such a contact behind it ("Tool execution unavailable
+# during validation.").
+CALL_TEST = "connect:ValidationTestType"
 
 # How long the agent gets to finish its turn, and to write its trace.
 TURN_SECONDS = 90
@@ -154,22 +166,42 @@ def find_agent(qconnect, assistant_id, experience, name=None):
     sys.exit(f"No {wanted}. Agents here: {', '.join(sorted(agent['name'] for agent in agents)) or 'none'}.")
 
 
-def last_call(connect, instance_id, hours=24):
-    """The ID of the last voice contact of the instance."""
+def voice_contacts(connect, instance_id, hours=24):
+    """The voice contacts of the instance in the last hours, the latest first."""
     now = datetime.datetime.now(datetime.timezone.utc)
 
-    contacts = connect.search_contacts(
+    for contact in diagnosis.pages(
+        connect, "search_contacts", "Contacts",
         InstanceId=instance_id,
         TimeRange={"Type": "INITIATION_TIMESTAMP", "StartTime": now - datetime.timedelta(hours=hours), "EndTime": now},
         Sort={"FieldName": "INITIATION_TIMESTAMP", "Order": "DESCENDING"},
-        MaxResults=20,
-    )["Contacts"]
-
-    for contact in contacts:
+    ):
         if contact.get("Channel") == "VOICE":
+            yield contact
+
+
+def placed_by_a_call_test(connect, instance_id, contact):
+    """Whether a contact that a search found is one a call test placed. What
+    says so is on the contact itself: a search need not return it."""
+    if CALL_TEST in (contact.get("SegmentAttributes") or {}):
+        return True
+
+    described = connect.describe_contact(InstanceId=instance_id, ContactId=contact["Id"])["Contact"]
+
+    return CALL_TEST in (described.get("SegmentAttributes") or {})
+
+
+def last_call(connect, instance_id, hours=24):
+    """The ID of the last voice contact of the instance that a call test did
+    not place: an agent cannot run a tool behind one of those."""
+    for contact in voice_contacts(connect, instance_id, hours):
+        if not placed_by_a_call_test(connect, instance_id, contact):
             return contact["Id"]
 
-    sys.exit(f"No call in the last {hours} hours to put behind the session. Give --contact the ID of one.")
+    sys.exit(
+        f"No call in the last {hours} hours to put behind the session, other than the ones call tests placed. "
+        "Call the number, or give --contact the ID of a call."
+    )
 
 
 def flow_session_data(connect, instance_id, experience):
@@ -475,6 +507,12 @@ def print_turn(replies):
 
         if tool:
             print(f"   agent gives the call back with {tool}: {diagnosis.short(passed.get('reason') or '', 200)}")
+
+            # What the agent leaves for the flow to say as the last thing the caller hears.
+            if (passed.get(LAST_WORDS) or "").strip():
+                print(f"   the flow says: {diagnosis.short(passed[LAST_WORDS], 300)}")
+            else:
+                print("   !! it gave the tool no last words: the caller hears nothing before the flow goes on")
 
         print(f"   (conversation {state.get('status', '?')}{', ' + state['reason'] if state.get('reason') else ''})")
     elif not replies:

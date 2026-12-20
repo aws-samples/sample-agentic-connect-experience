@@ -44,6 +44,7 @@ from aws_cdk import (
 from constructs import Construct
 
 from ._common import ASSETS_PATH, LAMBDA_RUNTIME
+from .contact_flows import LAST_WORDS
 from .instance import ConnectInstance, depend_on_instance, instance_resources
 from .mcp_tools import RegisteredMcpTool
 from .props import ConnectPatternProps, check_tool_inputs
@@ -81,27 +82,43 @@ def transfer_tool_name(experience_name: str) -> str:
     return (TRANSFER_TOOL_PREFIX + re.sub(r"[^A-Za-z0-9]", "", experience_name))[:64]
 
 
-def _reason(description: str) -> dict:
-    """What both tools take: one reason. It is what an agent that handed the
+_SAID_FOR_YOU = (
+    " One or two short sentences, in the language you speak with the customer. The contact center says them for you "
+    "once you have used the tool, as the last thing the customer hears from you: write them as they are said, by the "
+    "rules for spoken messages, and do not say them yourself as well"
+)
+
+
+def ending_inputs(last_words: str, reason: str) -> dict:
+    """What a tool that ends the agent's part of the conversation takes: the
+    last words to the customer, which the flow says, and a reason. The reason
+    is what the call is remembered by, and what an agent that handed the
     conversation over is told when it gets the conversation back."""
     return {
         "type": "object",
-        "properties": {"reason": {"type": "string", "description": description}},
-        "required": ["reason"],
+        "properties": {
+            LAST_WORDS: {"type": "string", "description": last_words + "." + _SAID_FOR_YOU},
+            "reason": {"type": "string", "description": reason},
+        },
+        "required": [LAST_WORDS, "reason"],
     }
 
 
+_COMPLETION_LAST_WORDS = "Your goodbye to the customer"
+_ESCALATION_LAST_WORDS = "What you tell the customer as you pass them to a person: that a person is taking over, and why"
+_TRANSFER_LAST_WORDS = "What you tell the customer as you pass them on: which team is taking over"
 _ESCALATION_REASON = "Why the customer needs a human agent, in one sentence"
 
 
 def escalation_inputs(summary: Optional[ConnectPatternProps.EscalationSummary] = None) -> dict:
-    """What the tool that passes a caller to a person takes: a reason, and
-    with a summary what the person who takes the call is told as well. The
-    flow finds each of them under its name in the Lex session attributes."""
+    """What the tool that passes a caller to a person takes: the last words
+    to the customer, a reason, and with a summary what the person who takes
+    the call is told as well. The flow finds each of them under its name in
+    the Lex session attributes."""
     if not summary:
-        return _reason(_ESCALATION_REASON)
+        return ending_inputs(_ESCALATION_LAST_WORDS, _ESCALATION_REASON)
 
-    schema = _reason(summary.in_language(_ESCALATION_REASON))
+    schema = ending_inputs(_ESCALATION_LAST_WORDS, summary.in_language(_ESCALATION_REASON))
     schema["properties"].update(summary.tool_inputs)
     schema["required"] += list(summary.tool_inputs)
     check_tool_inputs(ESCALATE_TOOL, schema)
@@ -113,8 +130,9 @@ def _return_to_control_tools(
         escalation_summary: Optional[ConnectPatternProps.EscalationSummary] = None,
 ) -> List[wisdom.CfnAIAgent.ToolConfigurationProperty]:
     """The two reserved tools, in the shape the agents AWS ships have them:
-    a name, a type and a reason, and no tool ID. With an escalation summary,
-    the one that passes the caller to a person takes more than a reason."""
+    a name, a type and a reason, and no tool ID. Each also takes the agent's
+    last words to the customer, and with an escalation summary the one that
+    passes the caller to a person takes what that person is told."""
     return [
         wisdom.CfnAIAgent.ToolConfigurationProperty(
             tool_name=COMPLETE_TOOL,
@@ -123,7 +141,7 @@ def _return_to_control_tools(
             instruction=wisdom.CfnAIAgent.ToolInstructionProperty(
                 instruction="Use this tool when the customer confirms their issue is resolved or has no further questions."
             ),
-            input_schema=_reason("How the customer's issue was resolved, in one sentence"),
+            input_schema=ending_inputs(_COMPLETION_LAST_WORDS, "How the customer's issue was resolved, in one sentence"),
         ),
         wisdom.CfnAIAgent.ToolConfigurationProperty(
             tool_name=ESCALATE_TOOL,
@@ -145,7 +163,7 @@ def _transfer_tool(experience_name: str, when: str) -> wisdom.CfnAIAgent.ToolCon
         tool_type="RETURN_TO_CONTROL",
         description=f"Transfer the customer to {experience_name}.",
         instruction=wisdom.CfnAIAgent.ToolInstructionProperty(instruction=when),
-        input_schema=_reason("What the customer needs, in one sentence"),
+        input_schema=ending_inputs(_TRANSFER_LAST_WORDS, "What the customer needs, in one sentence"),
     )
 
 
