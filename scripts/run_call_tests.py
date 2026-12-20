@@ -53,6 +53,9 @@ call was about is checked by the script itself, which reads the call as
 - ``never_says``     words no agent said
 - ``given``          what an agent was told about the caller: {"ChargerDoctor": {"last_call": "E008"}}
                      holds when the session variable ``last_call`` of that agent had "E008" in it
+- ``contact_attributes``  what the flows kept on the contact, such as what the person who takes an
+                     escalated call is shown: {"escalated_by": "ChargerDoctor", "escalation_summary": true}
+                     holds when the first attribute has that text in it and the second has a value
 - ``ended_by``       "agent" (the flow ended the call) or "caller"
 - ``queued``         true: the call was put in a queue for a person; false: it was not
 
@@ -118,7 +121,8 @@ DEFAULT_OUTCOME = (
 )
 CUSTOMER = {"language": "en-US", "voice": "Joanna", "engine": "NEURAL", "style": "CONCISE", "mood": "NEUTRAL",
             "cooperation": "COOPERATIVE", "background": None}
-EXPECT = {"outcome", "answered_by", "uses", "never_uses", "speaks_before", "says", "never_says", "given", "ended_by", "queued"}
+EXPECT = {"outcome", "answered_by", "uses", "never_uses", "speaks_before", "says", "never_says", "given", "contact_attributes",
+          "ended_by", "queued"}
 ENDED_BY = {"agent": "CONTACT_FLOW_DISCONNECT", "caller": "CUSTOMER_DISCONNECT"}
 MAX_TURNS = 12
 
@@ -159,6 +163,12 @@ def problems_of(test):
     if not isinstance(given, dict) or not all(isinstance(variables, dict) for variables in given.values()):
         problems.append("'expect.given' names experiences, and for each the session variables and what they have in them: "
                         "{\"Orders\": {\"last_call\": \"pizza\"}}")
+
+    kept = expect.get("contact_attributes", {})
+
+    if not isinstance(kept, dict) or not all(words is True or isinstance(words, str) for words in kept.values()):
+        problems.append("'expect.contact_attributes' names attributes of the contact, and for each what it has in it, or true for any value: "
+                        "{\"escalated_by\": \"Orders\", \"escalation_summary\": true}")
 
     return problems
 
@@ -431,17 +441,20 @@ def what_happened(spans, names):
 
 
 def read_call(connect, qconnect, instance_id, records, names_by_assistant):
-    """The contact of a run and what its agents did."""
+    """The contact of a run, what its agents did, and what the flows kept on
+    the contact (its attributes)."""
     contact_id = contact_of(records)
+    nothing = {"answered_by": [], "given": {}, "said": [], "tools": [], "attributes": {}}
 
     if not contact_id:
-        return None, {"answered_by": [], "given": {}, "said": [], "tools": []}
+        return None, nothing
 
     contact = connect.describe_contact(InstanceId=instance_id, ContactId=contact_id)["Contact"]
+    attributes = connect.get_contact_attributes(InstanceId=instance_id, InitialContactId=contact_id).get("Attributes") or {}
     session_arn = (contact.get("WisdomInfo") or {}).get("SessionArn")
 
     if not session_arn:
-        return contact, {"answered_by": [], "given": {}, "said": [], "tools": []}
+        return contact, {**nothing, "attributes": attributes}
 
     assistant_id, session_id = session_arn.split("/")[-2:]
 
@@ -450,7 +463,7 @@ def read_call(connect, qconnect, instance_id, records, names_by_assistant):
 
     spans = terminal.read_trace(qconnect, assistant_id, session_id, turns=0)
 
-    return contact, what_happened(spans, names_by_assistant[assistant_id])
+    return contact, {**what_happened(spans, names_by_assistant[assistant_id]), "attributes": attributes}
 
 
 # -- checking ---------------------------------------------------------------------
@@ -531,6 +544,15 @@ def checks_of(test, status, records, contact, happened):
                 f"{variable} = {value}" if value is not None
                 else f"{agent} was given no {variable}" if theirs is not None else f"{agent} did not answer",
             ))
+
+    for name, words in (expect.get("contact_attributes") or {}).items():
+        value = (happened.get("attributes") or {}).get(name)
+        seen = f"the contact has no {name}" if value is None else f"{name} is empty" if not value.strip() else f"{name} = {value}"
+
+        if words is True:
+            checks.append((f"the contact has {name}", bool(value and value.strip()), seen))
+        else:
+            checks.append((f"the contact has {name} with \"{words}\"", value is not None and str(words).lower() in value.lower(), seen))
 
     if "ended_by" in expect:
         reason = (contact or {}).get("DisconnectReason")

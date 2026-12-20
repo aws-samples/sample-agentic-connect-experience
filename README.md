@@ -24,6 +24,7 @@ The intent is that consumers describe what they want in a few lines and get a wo
   - [AI agents with knowledge base and MCP tools](#ai-agents-with-knowledge-base-and-mcp-tools)
   - [Knowing who is calling: customer profiles](#knowing-who-is-calling-customer-profiles)
   - [Remembering a customer's last call](#remembering-a-customers-last-call)
+  - [Telling the person who takes over](#telling-the-person-who-takes-over)
   - [Passing callers to other experiences](#passing-callers-to-other-experiences)
   - [One stack per experience](#one-stack-per-experience)
 - [Repository layout](#repository-layout)
@@ -306,6 +307,40 @@ It is one call, in at most 255 characters, which is what a profile attribute hol
 
 Two of the sample's [call tests](#call-tests) cover it. `charger_error` ends with a restart, and checks afterwards that the call was written on the customer's profile. `error_comes_back` is the next day's call: its customer has that entry, both agents must have been given it, and the charger doctor must check the charger, say that the error is back after the restart, and pass the customer to a person without restarting again. That call, too, must be on the profile afterwards, as one that was passed to a person.
 
+### Telling the person who takes over
+
+When an agent passes a caller to a person, that person starts from nothing: they ask what the caller has already said. The pattern can have the agent say what the call is about, and show it next to the call:
+
+```python
+pattern = ConnectPattern(self, "ConnectPattern", ConnectPatternProps(
+    ...,
+    escalation_queue=ConnectPatternProps.EscalationQueue(time_zone="Europe/Madrid"),
+    escalation_summary=ConnectPatternProps.EscalationSummary(
+        also={"Customer": "$.Customer.FirstName", "Last call": memory.reference},
+    ),
+))
+```
+
+**The agent.** Its `Escalate` tool then takes more than a reason: what the customer wants in a phrase, a summary of what was asked and tried, and the customer's mood. The agent writes them as it passes the call on, in the language it speaks with the customer, or in the one you name (`language="English"`).
+
+**The flow.** The flow of every experience of the pattern copies what the agent gave the tool to attributes of the contact, with the name of the experience and whatever `also` names: things the flow knows and the agent does not have to repeat, such as who the customer is.
+
+| Attribute of the contact | What it holds |
+|---|---|
+| `escalation_customer_intent`, `escalation_summary`, `escalation_sentiment`, `escalation_reason` | What the agent gave the tool. The mood is `positive`, `neutral` or `frustrated` |
+| `escalated_by` | The experience whose agent passed the caller on |
+| `escalation_<label>` | One for each entry of `also`, named after its label (`escalation_last_call`). Empty when the flow has no value: a caller without a customer profile has no name |
+
+**The person.** The flow names a second flow, one for the whole pattern, as the one the agent workspace runs when the call is offered to a person. It shows one panel next to the call: what the customer wants, their mood and who passed them on at the top, the agent's summary as the text, and the reason with the entries of `also` below it. `heading`, `labels` and `seconds` (how long the panel stays, an hour by default) change its words and its time.
+
+Three things to know:
+
+- The panel shows in the agent workspace (`https://<alias>.my.connect.aws/agent/`), not in the Contact Control Panel.
+- A person sees it when their security profile has **Agent Applications - Custom views**. The admin user of the pattern has it.
+- Connect runs the panel as a chat contact of its own, with a copy of the attributes of the call. It counts towards the chats an instance can have at a time.
+
+The attributes are on the contact whether a panel shows them or not, so a screen pop of your own, a report or a routing rule can read them too. Two of the sample's [call tests](#call-tests) check them: `safety_escalation` and `error_comes_back`.
+
 ### Passing callers to other experiences
 
 An experience can pass its callers on to other experiences: its agent finds out what the caller needs, and the experience that deals with it takes over. There are two ways, and an experience can use both.
@@ -450,6 +485,7 @@ Putting every experience in the same stack as the pattern works just as well for
 │   └── assets/                         Lambdas and flow templates shipped with the constructs
 │       ├── flows/agentic_voice.json    The agentic voice flow, with placeholders
 │       ├── flows/queue_hold.json       What an escalated caller hears while waiting for a person
+│       ├── flows/escalation_summary.json  What the person who takes an escalated call is shown
 │       ├── func_extract_country_code/
 │       ├── func_update_session_data/
 │       ├── func_remember_call/         Writes how a call ended on the caller's profile
@@ -500,6 +536,8 @@ The experiences:
 - **Sign-up** (`SignUpStack`, inbound). Answers the claimed phone number. Its flow looks the caller up first: a caller whose customer profile has an account number is handed to the front door before a word is said (`known_callers`). Anyone else is told that their number is not registered and asked for their name. The agent calls `REGISTER_CUSTOMER`, a Lambda function that puts a new account number and the name on the customer profile of the number (the profile Connect made when the number first called, or a new one) and gives the account two chargers, one of them stopped by error `E008`, so that a new customer has something to call about. The agent then transfers the caller to the front door. So the first call from a number signs it up, and every later call goes straight to the front door.
 
 The sample remembers each customer's last call (`CALL_MEMORY` in `stacks/common.py`), and every agent written with `voice_agent_prompt` is given it as `last_call`. Two of them act on it. The front door understands a caller who says that a problem is back, and sends them to the team that dealt with it. The charger doctor does not restart a charger it restarted for the same error on the last call: it tells the customer that the error has come back, and passes them to a person.
+
+When an agent of the sample passes a caller to a person, that person sees what the call is about in the agent workspace (`ESCALATION_SUMMARY` in `stacks/common.py`): what the agent says of it, and the customer's name, account and last call, which the flow has.
 
 All five use the same construct with different content. This is the whole customer support experience:
 
@@ -562,6 +600,7 @@ Connect only calls the countries an instance is allowed to call, and the list a 
 | `voice_provider` | no (`amazon` default) | `amazon`, `deepgram` or `elevenlabs`                                                                        |
 | `voice` | no | A `VoiceProfile`: provider, speech recognition, turn-taking, API key. Replaces `voice_provider`             |
 | `call_memory` | no | A `CallMemory`: keep each customer's last call on their profile, for the agents of their next call. Off when left out |
+| `escalation_summary` | no | An `EscalationSummary`: have the agent say what a call is about as it passes it to a person, and show it next to the call in the agent workspace. Needs `escalation_queue`. Off when left out |
 | `phone_number` | no | Country code and phone type to claim                                                                        |
 | `escalation_queue` | no | Time zone plus hours-of-operation config. `hold_prompt` names the audio callers wait with (a prompt of the instance; default `Music_Pop_ThisAndThatIsLife_Inst.wav`, the music the queue flow of a new instance plays) |
 | `admin_user` | no | Username, and optionally a `SecretValue` password. Without one, the stack gets a `NoEcho` parameter, `ConnectAdminPassword`, and asks for the password at deploy time |
@@ -682,6 +721,7 @@ Deploying the sample app materializes roughly the following (some via native L1 
 
 - 1 Connect instance, 1 Customer Profiles domain (rule-based matching enabled) and its integration with the instance, 1 claimed phone number
 - 1 escalation queue with hours of operation, 1 routing profile that serves it, 1 customer queue flow that plays the hold audio, 1 admin user with that routing profile
+- 1 contact flow that shows the person who takes an escalated call what it is about (the sample has an escalation summary)
 - 1 Lex V2 bot with 2 locales (`en_US`, `es_ES`), 1 bot version, 1 alias
 - 1 Wisdom assistant and its integration association with the instance
 - 1 knowledge base with S3 data integration and assistant association, and its S3 bucket (with 24 uploaded documents)
@@ -847,6 +887,8 @@ It opens a session with the agent the way a contact flow does, sends each senten
 
 A tool call that fails with "Target entity not found" means Connect found no security profile for the agent. The profile has to be on the agent's ARN without a qualifier, which is where the constructs put it; `diagnose_call.py` shows where it is.
 
+An agent that fails on every reply, every call with it, right after a deployment that changed one of its tools: look at the numbers in the tool's input schema. CloudFormation hands Connect a number in it as text (`"maxLength": 500` arrives as `"maxLength": "500"`), Connect stores the tool all the same, and the model call then fails ("There was an orchestration error" in the trace). The example schema of the Connect guide has such a limit. The constructs refuse a tool whose input schema has a number or a `true`/`false` in it when the app is synthesized, and say where: leave it out and say it in the description ("500 characters at most"). A list of allowed texts (`enum`) is fine.
+
 A deployment that stops at a contact flow with `InvalidContactFlowException` does not say what is wrong with the flow: CloudFormation does not pass Connect's reasons on. Connect gives them when it is asked directly. Create the same content as a new flow with boto3 (`create_contact_flow`), and the error has them in `error.response["problems"]`, each with the path of the block it is about ("Invalid characters in identifier. Path: Actions[24].Identifier"). Worth doing before a deployment when you change the flow template or write one of your own.
 
 After a hand-off, two other errors point at security profiles. "Could not obtain an authorization token for the AI agent" means the agent that was handed the conversation has no profile on the ARN of the version the hand-off names. "Tool is not allowed" means the profiles of the agent that handed over do not allow that tool. See [Passing callers to other experiences](#passing-callers-to-other-experiences).
@@ -906,6 +948,7 @@ Even with that outcome, Connect now and then hangs up when the customer has what
 | `never_uses` | These tools were not used |
 | `speaks_before` | These tools were never used without a word in the same reply |
 | `says`, `never_says` | An agent said this, or no agent did, as the agent wrote it |
+| `contact_attributes` | The flows kept this on the contact. `{"escalated_by": "ChargerDoctor", "escalation_summary": true}` holds when the first attribute has that text in it and the second has any value. It is how a test checks what the person who takes an escalated call is shown |
 | `given` | An agent was told this about the caller. `{"ChargerDoctor": {"last_call": "E008"}}` holds when the session variable `last_call` of that agent had "E008" in it when the agent took the call; a variable without a value reads `(none)`. It is read from the prompt the trace keeps for each reply, for prompts written with `voice_agent_prompt` |
 | `ended_by` | `"agent"`: the flow ended the call; `"caller"`: the customer did |
 | `queued` | `true`: the call was put in a queue for a person; `false`: it was not |

@@ -26,9 +26,10 @@ from connect_pattern import (
 )
 from connect_pattern.agents import transfer_tool_name
 from connect_pattern.contact_flows import (
-    AGENTIC_VOICE_FLOW_PATH, add_call_memory, check_block_names, profile_fields, render_flow_template,
+    AGENTIC_VOICE_FLOW_PATH, add_call_memory, add_escalation_summary, check_block_names, profile_fields, render_flow_template,
 )
 from connect_pattern.prompts import NO_VALUE, accepts_message_prefill, voice_agent_prompt, without_message_prefill
+from connect_pattern.props import check_tool_inputs
 from stacks import ChargerDoctorStack, CustomerSupportStack, FrontDoorStack, SharedStack, SignUpStack, TechnicianVisitStack
 from stacks.common import AGENT_MODEL_ID
 
@@ -703,6 +704,54 @@ def test_a_tool_schema_that_does_not_describe_the_tool_is_refused(app):
     alone.write_text(json.dumps(json.loads(_tool_schema().read_text())[0]))
 
     assert ConnectPatternProps.McpTool(name="PLACE_ORDER", function=function, schema=str(alone)).definition["name"] == "PLACE_ORDER"
+
+
+def test_a_tool_whose_inputs_have_a_number_is_refused_before_it_is_deployed(app):
+    """CloudFormation hands Connect a number in the schema of a tool as text.
+    Seen in a deployment: ``"maxLength": 500`` arrived as ``"maxLength":
+    "500"``, Connect stored the tool, and every agent that had it failed on
+    every reply, every call with it. A copy of such an agent with the number
+    as a number answered."""
+    stack, pattern = _pattern(app)
+    function = _tool(stack).function
+    limited = {
+        "type": "object", "required": ["note"],
+        "properties": {"note": {"type": "string", "description": "A note.", "maxLength": 500}},
+    }
+    with pytest.raises(ValueError) as refused:
+        ConnectPatternProps.McpTool(name="ADD_NOTE", function=function, schema=_tool_schema("ADD_NOTE", inputSchema=limited))
+
+    said = str(refused.value)
+
+    # Which tool, where, and what to do instead.
+    assert "The input schema of the tool ADD_NOTE has a number or a true/false at properties.note.maxLength (500)" in said
+    assert "the agent then fails on every reply" in said and "say it in the description" in said
+
+
+@pytest.mark.parametrize("schema, found", [
+    ({"type": "object", "properties": {"size": {"type": "integer", "minimum": 1, "maximum": 3}}}, "properties.size.minimum (1), properties.size.maximum (3)"),
+    ({"type": "object", "properties": {"sizes": {"type": "array", "items": {"type": "string"}, "maxItems": 5}}}, "properties.sizes.maxItems (5)"),
+    ({"type": "object", "properties": {"size": {"type": "string", "enum": ["s", 2]}}}, "properties.size.enum[1] (2)"),
+    ({"type": "object", "properties": {"price": {"type": "number", "multipleOf": 0.5}}}, "properties.price.multipleOf (0.5)"),
+    # Not text either. Not seen to break an agent: refused as a precaution.
+    ({"type": "object", "additionalProperties": False, "properties": {}}, "additionalProperties (false)"),
+    ({"type": "object", "properties": {"gift": {"type": "boolean", "default": True}}}, "properties.gift.default (true)"),
+])
+def test_every_number_and_true_or_false_in_the_inputs_of_a_tool_is_found(schema, found):
+    with pytest.raises(ValueError, match=re.escape(f"at {found}. CloudFormation")):
+        check_tool_inputs("PLACE_ORDER", schema)
+
+
+def test_inputs_that_are_all_text_are_taken():
+    check_tool_inputs("PLACE_ORDER", {
+        "type": "object", "required": ["pizza", "sizes"],
+        "properties": {
+            "pizza": {"type": "string", "description": "The pizza, 80 characters at most.", "enum": ["margarita", "funghi"]},
+            "sizes": {"type": "array", "items": {"type": "string"}},
+            "count": {"type": "integer", "description": "How many: 1 to 9."},
+        },
+    })
+    check_tool_inputs("PLACE_ORDER", None)
 
 
 def test_the_two_tools_that_give_the_contact_back_are_the_ones_connect_reserves(app):
@@ -1885,6 +1934,301 @@ def test_a_flow_template_without_the_branch_on_the_tool_cannot_remember_calls():
         add_call_memory(json.dumps(only_transfers), "arn", "name", "Orders", "LastContact", ends=("Complete", "Escalate"), escalates="Escalate")
 
 
+# --- Escalation summary: what the person who takes a call is told -------------------------------------
+
+SAID = ["reason", "customer_intent", "summary", "sentiment"]
+
+
+def _summarizing(app, **overrides):
+    return _pattern(app, escalation_summary=ConnectPatternProps.EscalationSummary(**overrides))
+
+
+def _keywords(schema) -> set:
+    """Every keyword of a JSON schema, the names of its properties left out."""
+    if not isinstance(schema, dict):
+        return set()
+
+    found = set(schema)
+
+    for keyword, value in schema.items():
+        for inner in (value.values() if keyword == "properties" else [value]):
+            found |= _keywords(inner)
+
+    return found
+
+
+def _escalate_inputs(template: Template) -> dict:
+    (tool,) = [tool for tool in _tools(template) if tool["ToolName"] == "Escalate"]
+
+    return tool["InputSchema"]
+
+
+def test_a_pattern_tells_the_person_nothing_about_a_call_unless_asked(app):
+    stack, pattern = _pattern(app)
+    _experience(stack, pattern)
+    template = Template.from_stack(stack)
+
+    assert pattern.escalation_summary is None and pattern.escalation_summary_flow is None
+    assert _flow_types(template) == ["CONTACT_FLOW", "CUSTOMER_QUEUE"]
+    # The tool takes a reason, as it always did, and the flow queues the caller at once.
+    assert _escalate_inputs(template) == {
+        "type": "object", "required": ["reason"],
+        "properties": {"reason": {"type": "string", "description": "Why the customer needs a human agent, in one sentence"}},
+    }
+    flow = _flow(template, "Orders")
+    branches = {branch["Condition"]["Operands"][0]: branch["NextAction"] for branch in _action(flow, "Compare", "Check contact attributes")["Transitions"]["Conditions"]}
+
+    assert branches["Escalate"] == "Set hold flow" and not [a for a in flow["Actions"] if a["Type"] == "UpdateContactEventHooks" and "DefaultAgentUI" in a["Parameters"]["EventHooks"]]
+
+
+def test_the_tool_that_passes_a_caller_on_asks_the_agent_for_what_the_person_is_told(app):
+    stack, pattern = _summarizing(app)
+    _experience(stack, pattern)
+    template = Template.from_stack(stack)
+    inputs = _escalate_inputs(template)
+
+    assert list(inputs["properties"]) == SAID and inputs["required"] == SAID
+    assert inputs["properties"]["reason"] == {"type": "string", "description": "Why the customer needs a human agent, in one sentence"}
+    assert "what the customer asked for and what you did or tried" in inputs["properties"]["summary"]["description"]
+    # What a value may be is said in words. The example of the Connect guide limits the summary with a number
+    # ("maxLength": 500), and a number in the schema of a tool does not survive CloudFormation: see
+    # test_a_tool_whose_inputs_have_a_number_is_refused_before_it_is_deployed.
+    assert "500 characters at most" in inputs["properties"]["summary"]["description"]
+    assert inputs["properties"]["sentiment"]["description"].endswith("One of these words: positive, neutral, frustrated")
+
+    for tool in _tools(template):
+        assert _keywords(tool["InputSchema"]) <= {"type", "description", "properties", "required", "items"}, tool["ToolName"]
+
+    # The tool that ends a call is as it was.
+    (complete,) = [tool for tool in _tools(template) if tool["ToolName"] == "Complete"]
+
+    assert list(complete["InputSchema"]["properties"]) == ["reason"]
+
+
+def test_the_agent_can_be_told_which_language_to_write_in_for_the_person(app):
+    stack, pattern = _summarizing(app, language="English")
+    _experience(stack, pattern)
+    properties = _escalate_inputs(Template.from_stack(stack))["properties"]
+
+    for name in ("reason", "customer_intent", "summary"):
+        assert properties[name]["description"].endswith(". Write it in English"), name
+
+    # Nothing to write in a language: it is one of three words.
+    assert "Write it in" not in properties["sentiment"]["description"]
+    # The class keeps what it is made from: another pattern is not told to write in English.
+    assert "Write it in" not in json.dumps(ConnectPatternProps.EscalationSummary().tool_inputs)
+
+
+def test_a_flow_keeps_what_the_agent_said_of_the_call_and_names_the_screen_before_it_queues_the_caller(app):
+    stack, pattern = _summarizing(app, also={"Customer": "$.Customer.FirstName", "Last order": "$.Customer.Attributes.LastOrder"})
+    _experience(stack, pattern, "Orders")
+    flow = _flow(Template.from_stack(stack), "Orders")
+    check = _action(flow, "Compare", "Check contact attributes")
+    branches = {branch["Condition"]["Operands"][0]: branch["NextAction"] for branch in check["Transitions"]["Conditions"]}
+
+    # Only where the agent passes the caller to a person.
+    assert branches == {"Complete": "Disconnect 2", "Escalate": "Note the escalation"}
+    noted = _action_by_id(flow, "Note the escalation")
+
+    assert noted["Type"] == "UpdateContactAttributes" and noted["Parameters"] == {"TargetContact": "Current", "Attributes": {
+        # What the agent gave the tool, under the names the person's screen reads, and whose agent it was.
+        "escalation_reason": "$.Lex.SessionAttributes.reason",
+        "escalation_customer_intent": "$.Lex.SessionAttributes.customer_intent",
+        "escalation_summary": "$.Lex.SessionAttributes.summary",
+        "escalation_sentiment": "$.Lex.SessionAttributes.sentiment",
+        "escalated_by": "Orders",
+    }}
+    also = _action_by_id(flow, "Note the customer")
+
+    assert also["Type"] == "UpdateContactAttributes" and also["Parameters"] == {"TargetContact": "Current", "Attributes": {
+        "escalation_customer": "$.Customer.FirstName", "escalation_last_order": "$.Customer.Attributes.LastOrder"}}
+    screen = _action_by_id(flow, "Set the agent screen")
+
+    assert screen["Type"] == "UpdateContactEventHooks" and screen["Parameters"] == {"EventHooks": {"DefaultAgentUI": "REFERENCE"}}
+    # One after the other, and then the flow goes on as it did. A block that fails does not keep the caller from the queue.
+    order = ["Note the escalation", "Note the customer", "Set the agent screen", "Set hold flow"]
+
+    for name, then in zip(order, order[1:]):
+        assert _action_by_id(flow, name)["Transitions"] == {"NextAction": then, "Errors": [{"NextAction": then, "ErrorType": "NoMatchingError"}]}, name
+
+    # The flow designer shows which values are read and which flow is named.
+    metadata = flow["Metadata"]["ActionMetadata"]
+
+    assert metadata["Note the escalation"]["dynamicParams"] == [f"escalation_{name}" for name in SAID]
+    assert metadata["Note the customer"]["parameters"]["Attributes"] == {
+        "escalation_customer": {"useDynamic": True}, "escalation_last_order": {"useDynamic": True}}
+    assert metadata["Set the agent screen"]["parameters"] == {"EventHooks": {"DefaultAgentUI": {"displayName": "Escalation queue summary"}}}
+    assert metadata["Set the agent screen"]["contactFlow"] == {"text": "Escalation queue summary", "id": "REFERENCE"}
+    # Every block of the flow is still one the flow leads to.
+    reached = {target for action in flow["Actions"] for target in _targets(action)} | {flow["StartAction"]}
+
+    assert {action["Identifier"] for action in flow["Actions"]} <= reached
+
+
+def test_a_summary_that_shows_nothing_else_has_no_block_for_it(app):
+    stack, pattern = _summarizing(app)
+    _experience(stack, pattern, "Orders")
+    flow = _flow(Template.from_stack(stack), "Orders")
+
+    assert not [action for action in flow["Actions"] if action["Identifier"] == "Note the customer"]
+    assert _action_by_id(flow, "Note the escalation")["Transitions"]["NextAction"] == "Set the agent screen"
+    assert _action_by_id(flow, "Set the agent screen")["Transitions"]["NextAction"] == "Set hold flow"
+
+
+def test_the_summary_is_kept_before_the_call_is_written_down(app):
+    """The last call the person is shown is the one before this one."""
+    stack, pattern = _pattern(
+        app, call_memory=ConnectPatternProps.CallMemory(),
+        escalation_summary=ConnectPatternProps.EscalationSummary(also={"Last call": "$.Customer.Attributes.LastContact"}),
+    )
+    _experience(stack, pattern, "Orders")
+    flow = _flow(Template.from_stack(stack), "Orders")
+    order = ["Note the escalation", "Note the customer", "Set the agent screen", "Remember the Escalate call", "Set hold flow"]
+
+    assert [_action_by_id(flow, name)["Transitions"]["NextAction"] for name in order[:-1]] == order[1:]
+    # A call that ends is written down as before.
+    branches = {branch["Condition"]["Operands"][0]: branch["NextAction"] for branch in _action(flow, "Compare", "Check contact attributes")["Transitions"]["Conditions"]}
+
+    assert branches == {"Complete": "Remember the Complete call", "Escalate": "Note the escalation"}
+
+
+def test_the_look_up_of_the_caller_keeps_what_the_person_is_shown(app):
+    """The look-up only keeps the fields it is asked for."""
+    stack, pattern = _summarizing(app, also={"Plan": "$.Customer.Attributes.Plan", "Since": "$.Attributes.customer_since"})
+    _experience(stack, pattern, "Orders", session_data={"language_name": "$.DataTables.x.language_name", "name": "$.Customer.FirstName"})
+    flow = _flow(Template.from_stack(stack), "Orders")
+
+    assert _action(flow, "GetCustomerProfile")["Parameters"]["ProfileResponseData"] == ["Attributes.Plan", "FirstName"]
+    # What is not of the profile is not asked of it.
+    assert _action_by_id(flow, "Note the customer")["Parameters"]["Attributes"] == {
+        "escalation_plan": "$.Customer.Attributes.Plan", "escalation_since": "$.Attributes.customer_since"}
+
+
+def test_the_agent_workspace_shows_the_summary_in_one_panel(app):
+    stack, pattern = _summarizing(app, also={"Customer": "$.Customer.FirstName", "Last order": "$.Customer.Attributes.LastOrder"})
+    _experience(stack, pattern, "Orders")
+    template = Template.from_stack(stack)
+
+    # One flow more than the experience's and the one callers wait in.
+    assert _flow_types(template) == ["CONTACT_FLOW", "CONTACT_FLOW", "CUSTOMER_QUEUE"]
+    assert pattern.escalation_summary_flow.name == "Escalation queue summary"
+    flow = _flow(template, "Escalation queue summary")
+    shown = _action(flow, "ShowView")
+
+    # The view AWS ships for a screen that shows information, named as Connect was seen to take it.
+    assert shown["Parameters"]["ViewResource"] == {"Id": "arn:REFERENCE:connect:us-east-1:aws:view/detail:1"}
+    assert shown["Parameters"]["InvocationTimeLimitSeconds"] == "3600"
+    assert shown["Parameters"]["ViewData"] == {
+        "Heading": "Passed on by an AI agent",
+        # What the agent wrote for the person, as the text of the page.
+        "Description": "$.Attributes.escalation_summary",
+        # What is read at a glance.
+        "AttributeBar": [
+            {"Label": "Wants", "Value": "$.Attributes.escalation_customer_intent"},
+            {"Label": "Mood", "Value": "$.Attributes.escalation_sentiment"},
+            {"Label": "Passed on by", "Value": "$.Attributes.escalated_by"},
+        ],
+        # The reason, and what else the flow knows, as a list of labels and values.
+        "Sections": [{"Items": [
+            {"Label": "Why a person", "Value": "$.Attributes.escalation_reason"},
+            {"Label": "Customer", "Value": "$.Attributes.escalation_customer"},
+            {"Label": "Last order", "Value": "$.Attributes.escalation_last_order"},
+        ]}],
+    }
+    # Nothing to press: the panel is there until it is not needed. However the block ends, the flow ends.
+    assert shown["Transitions"]["Conditions"] == [] and shown["Transitions"]["NextAction"] == "End"
+    assert {error["ErrorType"]: error["NextAction"] for error in shown["Transitions"]["Errors"]} == {
+        "NoMatchingCondition": "End", "NoMatchingError": "End", "TimeLimitExceeded": "End"}
+    assert flow["StartAction"] == "Set logging" and [action["Identifier"] for action in flow["Actions"]] == ["Set logging", "Show the summary", "End"]
+    assert _action_by_id(flow, "End")["Type"] == "DisconnectParticipant"
+    # What the panel reads is what the flows of the experiences keep.
+    orders = _flow(template, "Orders")
+    kept = {**_action_by_id(orders, "Note the escalation")["Parameters"]["Attributes"], **_action_by_id(orders, "Note the customer")["Parameters"]["Attributes"]}
+    read = [shown["Parameters"]["ViewData"]["Description"]] + [
+        item["Value"] for item in shown["Parameters"]["ViewData"]["AttributeBar"] + shown["Parameters"]["ViewData"]["Sections"][0]["Items"]]
+
+    assert sorted(read) == sorted(f"$.Attributes.{name}" for name in kept)
+    check_block_names(json.dumps(flow))
+
+
+def test_the_panel_can_have_other_words_and_stay_for_another_time(app):
+    stack, _ = _summarizing(app, heading="De un agente", seconds=900, labels={"sentiment": "Ánimo", "reason": "Motivo"})
+    shown = _action(_flow(Template.from_stack(stack), "Escalation queue summary"), "ShowView")["Parameters"]
+
+    assert shown["InvocationTimeLimitSeconds"] == "900" and shown["ViewData"]["Heading"] == "De un agente"
+    # A label that is not given keeps its own.
+    assert [item["Label"] for item in shown["ViewData"]["AttributeBar"]] == ["Wants", "Ánimo", "Passed on by"]
+    assert [item["Label"] for item in shown["ViewData"]["Sections"][0]["Items"]] == ["Motivo"]
+
+
+def test_the_summary_flow_is_named_after_the_queue(app):
+    stack, pattern = _pattern(
+        app, escalation_queue=ConnectPatternProps.EscalationQueue(time_zone="Europe/Madrid", name="People"),
+        escalation_summary=ConnectPatternProps.EscalationSummary(),
+    )
+    _experience(stack, pattern, "Orders")
+    template = Template.from_stack(stack)
+
+    assert _flow(template, "People summary")["StartAction"] == "Set logging"
+    assert _flow(template, "Orders")["Metadata"]["ActionMetadata"]["Set the agent screen"]["contactFlow"]["text"] == "People summary"
+
+
+def test_the_summary_is_also_for_an_experience_in_a_stack_of_its_own(app):
+    shared, pattern = _summarizing(app)
+    stack = cdk.Stack(app, "OrdersStack", env=ENV)
+    _experience(stack, pattern, "Orders")
+    template = Template.from_stack(stack)
+
+    # The flow that shows the summary is the pattern's: one for every experience.
+    assert _flow_types(template) == ["CONTACT_FLOW"] and _flow_types(Template.from_stack(shared)) == ["CONTACT_FLOW", "CUSTOMER_QUEUE"]
+    assert any("EscalationSummaryFlow" in json.dumps(reference) for reference in _flow_references(template, "Orders"))
+    assert list(_escalate_inputs(template)["properties"]) == SAID
+
+
+@pytest.mark.parametrize("arguments, problem", [
+    ({"seconds": 30}, "a panel stays between a minute"),
+    ({"seconds": 86401}, "a panel stays between a minute"),
+    ({"also": {"Customer": "Ana"}}, "it has to be where a flow finds the value"),
+    ({"also": {"!!!": "$.Customer.FirstName"}}, "has no name of its own"),
+    # What the agent says of the call has these names already.
+    ({"also": {"Summary": "$.Customer.FirstName"}}, "'escalation_summary', which is taken"),
+    ({"also": {"customer intent": "$.Customer.FirstName"}}, "'escalation_customer_intent', which is taken"),
+    ({"also": {"Reason": "$.Customer.FirstName"}}, "'escalation_reason', which is taken"),
+    ({"also": {"Last call": "$.Customer.A", "last-call": "$.Customer.B"}}, "'escalation_last_call', which is taken"),
+    ({"labels": {"mood": "Ánimo"}}, "The panel has no entry called mood to label"),
+])
+def test_a_summary_that_cannot_work_is_said(arguments, problem):
+    with pytest.raises(ValueError, match=problem):
+        ConnectPatternProps.EscalationSummary(**arguments)
+
+
+def test_a_summary_needs_a_queue_of_people():
+    with pytest.raises(ValueError, match="without escalation_queue no call reaches a person"):
+        _props(escalation_queue=None, escalation_summary=ConnectPatternProps.EscalationSummary())
+
+
+def test_what_the_panel_shows_is_kept_in_attributes_named_after_its_labels():
+    name = ConnectPatternProps.EscalationSummary.attribute_of
+
+    assert [name(label) for label in ("Customer", "Last call", "  Plan (2026) ", "Nº de cuenta")] == [
+        "escalation_customer", "escalation_last_call", "escalation_plan_2026", "escalation_n_de_cuenta"]
+
+
+def test_a_flow_template_without_the_branch_for_the_tool_cannot_have_a_summary():
+    summary = ConnectPatternProps.EscalationSummary()
+
+    with pytest.raises(ValueError, match="needs one branch for the tool Escalate"):
+        add_escalation_summary(json.dumps({"Actions": []}), summary, "arn", "name", "Orders", escalates="Escalate")
+
+    only_complete = {"Actions": [{
+        "Identifier": "Check", "Type": "Compare", "Parameters": {"ComparisonValue": "$.Lex.SessionAttributes.Tool"},
+        "Transitions": {"NextAction": "End", "Conditions": [{"NextAction": "End", "Condition": {"Operator": "Equals", "Operands": ["Complete"]}}]},
+    }]}
+
+    with pytest.raises(ValueError, match="the contact flow template has 0"):
+        add_escalation_summary(json.dumps(only_complete), summary, "arn", "name", "Orders", escalates="Escalate")
+
+
 def test_a_prompt_says_what_a_variable_without_a_value_reads():
     prompt = voice_agent_prompt(
         role="You take orders.", instructions=["Take the order."],
@@ -2438,7 +2782,10 @@ def test_sample_shared_stack_holds_only_what_is_shared(sample):
         # The chargers of every account: written by one experience, read by another.
         DynamoDB__Table=1,
     )
-    assert _flow_types(templates["AgenticConnectStack"]) == ["CUSTOMER_QUEUE"]
+    # Two flows that are nobody's experience: what a caller hears while they wait for a person, and what
+    # that person is shown about the call.
+    assert _flow_types(templates["AgenticConnectStack"]) == ["CONTACT_FLOW", "CUSTOMER_QUEUE"]
+    assert _flow(templates["AgenticConnectStack"], "Escalation queue summary")["StartAction"] == "Set logging"
 
 
 @pytest.mark.parametrize("stack, experience, gateways, dynamodb_tables", [
@@ -2642,6 +2989,12 @@ def test_the_sample_remembers_each_customers_last_call(sample):
     # It is what the charger reports now that the last call is held against, not what the customer says:
     # a simulated customer who said "the same error as yesterday" was passed to a person unchecked.
     assert "Call it before anything else you do or decide about a charger, also when the customer says that a problem is back" in doctor
+    # A customer who is transferred to it has just been asked whether to check the charger, by the flow: the agent does
+    # not see that question. It took the "yes" that answered it for wanting a person, and passed the customer on unchecked.
+    assert "the customer has just been asked whether you should check their charger now, a question you do not see" in doctor
+    assert 'a "yes" means that you check the charger (rule 2)' in doctor and "has NOT asked for a person" in doctor
+    assert 'NEVER use "Escalate" before this tool has answered in this conversation, unless the customer asks for a person' in doctor
+    assert "or there is a safety concern (rule 10)" in doctor
     assert "Read it once GET_CHARGER_STATUS has answered, and hold it against what the charger reports now" in doctor
     # The customer hears why, in the reply that passes them on, and so does whoever takes the call.
     assert "In one and the same reply, tell the customer that the error has come back after the restart of their last call" in doctor
@@ -2654,6 +3007,43 @@ def test_the_sample_remembers_each_customers_last_call(sample):
     door = instructions("FrontDoorStack")
 
     assert "<last_call>, when it has a value, is the customer's last call" in door and "Do NOT read <last_call> to the customer" in door
+
+
+def test_the_sample_tells_the_person_who_takes_a_call_what_it_is_about(sample):
+    """Every agent of the sample says what a call is about as it passes it
+    on, every flow keeps it with what it knows of the customer, and one
+    panel shows it."""
+    _, templates = sample
+    shown = _action(_flow(templates["AgenticConnectStack"], "Escalation queue summary"), "ShowView")["Parameters"]["ViewData"]
+
+    assert [item["Label"] for item in shown["Sections"][0]["Items"]] == ["Why a person", "Customer", "Account", "Last call"]
+
+    for stack, experience in [
+        ("CustomerSupportStack", "CustomerSupport"), ("TechnicianVisitStack", "TechnicianVisit"),
+        ("ChargerDoctorStack", "ChargerDoctor"), ("FrontDoorStack", "FrontDoor"), ("SignUpStack", "SignUp"),
+    ]:
+        assert list(_escalate_inputs(templates[stack])["properties"]) == SAID, stack
+
+        # No tool of any agent of the sample is defined with more than the tools that are known to work.
+        for agent in templates[stack].find_resources("AWS::Wisdom::AIAgent").values():
+            for tool in agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]:
+                assert _keywords(tool.get("InputSchema")) <= {"type", "description", "properties", "required", "items"}, (stack, tool["ToolName"])
+
+        flow = _flow(templates[stack], experience)
+
+        assert _action_by_id(flow, "Note the escalation")["Parameters"]["Attributes"]["escalated_by"] == experience, stack
+        # What the flow found of the customer: who they are, and their last call.
+        assert _action_by_id(flow, "Note the customer")["Parameters"]["Attributes"] == {
+            "escalation_customer": "$.Customer.FirstName", "escalation_account": "$.Customer.AccountNumber",
+            "escalation_last_call": "$.Customer.Attributes.LastContact",
+        }, stack
+        # The look-up keeps them: they are what the agents are given too.
+        assert {"FirstName", "AccountNumber", "Attributes.LastContact"} <= set(_action(flow, "GetCustomerProfile")["Parameters"]["ProfileResponseData"]), stack
+        # The one panel of the shared stack, and then the call is written down and queued:
+        # the last call the person sees is the one before this one.
+        assert any("EscalationSummaryFlow" in json.dumps(reference) for reference in _flow_references(templates[stack], experience)), stack
+        assert _action_by_id(flow, "Set the agent screen")["Transitions"]["NextAction"] == "Remember the Escalate call", stack
+        assert _action_by_id(flow, "Remember the Escalate call")["Transitions"]["NextAction"] == "Set hold flow", stack
 
 
 def _function(template: Template, logical_id_starts: str) -> tuple:
@@ -2943,6 +3333,35 @@ def test_voice_agent_prompt_tells_the_agent_to_speak_before_it_ends_the_conversa
         # Also before an action: a restart the customer had just agreed to
         # ran in silence when the example only spoke of checking.
         assert 'or "I will do that now." when the customer has just agreed to something' in system
+
+
+WRITTEN_AS_IT_IS = ('What you give a tool is not spoken, and these rules are not for it: write it as it is written, with codes and '
+                    'numbers in their own form ("E002", never spelled out).')
+
+
+def test_voice_agent_prompt_keeps_the_spoken_form_out_of_what_a_tool_is_given():
+    """A code is spelled out for the voice ("E-zero-zero-eight"). An agent
+    wrote it that way in the reason it gave a tool, which is kept for the
+    customer's next call and shown to the person who takes the call (seen on
+    a simulated call)."""
+    yaml = pytest.importorskip("yaml")
+    system = yaml.safe_load(voice_agent_prompt(role="You take orders.", instructions=["Take the order."]))["system"]
+
+    assert system.count(WRITTEN_AS_IT_IS) == 1
+    # Right after the rules it sets a limit to, and inside the section on what is spoken.
+    assert system.index("spell it out with hyphens") < system.index(WRITTEN_AS_IT_IS) < system.index("Acknowledgment before a tool call")
+    assert system.index("<message_format>") < system.index(WRITTEN_AS_IT_IS) < system.index("</message_format>")
+
+
+def test_every_sample_agent_keeps_the_spoken_form_out_of_what_a_tool_is_given(sample):
+    """The prompts written by hand too."""
+    _, templates = sample
+
+    for stack in ["CustomerSupportStack", "ChargerDoctorStack", "TechnicianVisitStack", "FrontDoorStack", "SignUpStack"]:
+        (prompt,) = templates[stack].find_resources("AWS::Wisdom::AIPrompt").values()
+        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+
+        assert text.count(WRITTEN_AS_IT_IS) == 1, stack
 
 
 def test_every_sample_agent_is_told_to_speak_before_it_ends_the_conversation(sample):

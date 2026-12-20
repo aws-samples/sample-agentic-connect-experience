@@ -64,6 +64,7 @@ from .contact_flows import (
     SESSION_VARIABLES_PARAMETER,
     TRANSFERRED_ATTRIBUTE,
     add_call_memory,
+    add_escalation_summary,
     add_known_callers,
     add_transfers,
     block_names,
@@ -305,6 +306,8 @@ class Experience(Construct):
             knowledge_base.association if knowledge_base else None,
             name_suffix=name_suffix,
             transfers=[(transfer.experience.name, transfer.when) for transfer in self.transfers],
+            # What its tool asks for when it passes a caller to a person.
+            escalation_summary=pattern.escalation_summary,
         )
 
         self.security_profile, profile_binding = create_agent_security_profile(
@@ -532,7 +535,10 @@ class Experience(Construct):
         the template: they are added to the rendered flow, one for each of
         ``transfers`` (see ``contact_flows.add_transfers``). So is the branch
         that hands the callers the experience knows to another one
-        (``contact_flows.add_known_callers``).
+        (``contact_flows.add_known_callers``), the blocks that write down how
+        a call ended (``contact_flows.add_call_memory``) and the ones that
+        keep what the agent said of a call it passes to a person
+        (``contact_flows.add_escalation_summary``).
         """
         pattern = self.pattern
         secret = pattern.voice_provider_secret
@@ -550,7 +556,11 @@ class Experience(Construct):
             "COUNTRY_CODE_EXTRACTOR_FUNC_ARN": pattern.country_code_extractor_func.function_arn,
             "COUNTRY_CODE_EXTRACTOR_FUNC_NAME": pattern.country_code_extractor_func.function_name,
             "SESSION_DATA_ATTRS": {**session_data, SESSION_VARIABLES_PARAMETER: ",".join(session_data)},
-            "PROFILE_FIELDS": profile_fields(session_data),
+            # What the look-up of the caller keeps: what the agent is given,
+            # and what the person who takes an escalated call is shown.
+            "PROFILE_FIELDS": profile_fields({
+                **session_data, **(pattern.escalation_summary.also if pattern.escalation_summary else {}),
+            }),
             "COUNTRY_CODE_ATTRS": {
                 "supported_country_codes": ",".join(country_codes),
                 "fallback_country_code": fallback_country_code,
@@ -613,6 +623,18 @@ class Experience(Construct):
                 self.name,
                 pattern.call_memory.attribute,
                 ends=(COMPLETE_TOOL, ESCALATE_TOOL),
+                escalates=ESCALATE_TOOL,
+            )
+
+        # Last, so that the summary is kept before anything else is done
+        # with a call that is passed to a person.
+        if pattern.escalation_summary:
+            content = add_escalation_summary(
+                content,
+                pattern.escalation_summary,
+                pattern.escalation_summary_flow.attr_contact_flow_arn,
+                pattern.escalation_summary_flow.name,
+                self.name,
                 escalates=ESCALATE_TOOL,
             )
 

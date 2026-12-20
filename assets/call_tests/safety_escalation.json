@@ -26,6 +26,13 @@
     "says": [
       "stop using"
     ],
+    "contact_attributes": {
+      "escalated_by": "CustomerSupport",
+      "escalation_reason": true,
+      "escalation_customer_intent": true,
+      "escalation_summary": true,
+      "escalation_sentiment": true
+    },
     "queued": true
   }
 }

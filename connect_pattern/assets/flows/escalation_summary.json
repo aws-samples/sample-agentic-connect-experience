@@ -1,0 +1,86 @@
+{
+  "Version": "2019-10-30",
+  "StartAction": "Set logging",
+  "Metadata": {
+    "entryPointPosition": {
+      "x": 40,
+      "y": 40
+    },
+    "ActionMetadata": {
+      "Set logging": {
+        "position": {
+          "x": 200,
+          "y": 40
+        },
+        "isFriendlyName": true
+      },
+      "Show the summary": {
+        "position": {
+          "x": 460,
+          "y": 40
+        },
+        "isFriendlyName": true
+      },
+      "End": {
+        "position": {
+          "x": 720,
+          "y": 40
+        },
+        "isFriendlyName": true
+      }
+    },
+    "Annotations": [],
+    "name": "${CONTACT_FLOW_NAME}",
+    "description": "",
+    "type": "contactFlow",
+    "status": "published",
+    "hash": {}
+  },
+  "Actions": [
+    {
+      "Parameters": {
+        "FlowLoggingBehavior": "Enabled"
+      },
+      "Identifier": "Set logging",
+      "Type": "UpdateFlowLoggingBehavior",
+      "Transitions": {
+        "NextAction": "Show the summary"
+      }
+    },
+    {
+      "Parameters": {
+        "ViewResource": {
+          "Id": "${VIEW_ARN}"
+        },
+        "InvocationTimeLimitSeconds": "${SECONDS}",
+        "ViewData": "${VIEW_DATA}"
+      },
+      "Identifier": "Show the summary",
+      "Type": "ShowView",
+      "Transitions": {
+        "NextAction": "End",
+        "Conditions": [],
+        "Errors": [
+          {
+            "NextAction": "End",
+            "ErrorType": "NoMatchingCondition"
+          },
+          {
+            "NextAction": "End",
+            "ErrorType": "NoMatchingError"
+          },
+          {
+            "NextAction": "End",
+            "ErrorType": "TimeLimitExceeded"
+          }
+        ]
+      }
+    },
+    {
+      "Parameters": {},
+      "Identifier": "End",
+      "Type": "DisconnectParticipant",
+      "Transitions": {}
+    }
+  ]
+}

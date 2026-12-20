@@ -46,6 +46,16 @@
     "says": [
       "reinici"
     ],
+    "contact_attributes": {
+      "escalated_by": "ChargerDoctor",
+      "escalation_reason": "E008",
+      "escalation_customer_intent": true,
+      "escalation_summary": true,
+      "escalation_sentiment": true,
+      "escalation_customer": "Carmen",
+      "escalation_account": true,
+      "escalation_last_call": "E008"
+    },
     "queued": true
   }
 }

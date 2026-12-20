@@ -8,29 +8,33 @@ of one deployment were replaced by placeholders. Two forms are used:
 
 The placeholders an ``Experience`` fills in are listed in ``experience.py``.
 
-The pattern ships two templates:
+The pattern ships three templates:
 
 - the agentic voice flow: it finds the caller's country, loads their language
   row, sets the voice, greets, and lets the AI agent hold the conversation
   until the agent ends it or escalates to the queue;
-- the queue hold flow: what a caller hears while waiting for a person.
+- the queue hold flow: what a caller hears while waiting for a person;
+- the escalation summary flow: what the agent workspace shows that person
+  about the call, when the pattern has an escalation summary.
 """
 
 import hashlib
 import json
 import re
 import uuid
-from typing import Any, List, Mapping, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Sequence, Tuple, Union
 
-from aws_cdk import Stack, aws_connect as connect
+from aws_cdk import Aws, Stack, aws_connect as connect
 from constructs import Construct
 
 from ._common import ASSETS_PATH
 from .instance import ConnectInstance, depend_on_instance
+from .props import ConnectPatternProps
 from .voice import LANG_CONFIG_QUERY
 
 AGENTIC_VOICE_FLOW_PATH = ASSETS_PATH / "flows" / "agentic_voice.json"
 QUEUE_HOLD_FLOW_PATH = ASSETS_PATH / "flows" / "queue_hold.json"
+ESCALATION_SUMMARY_FLOW_PATH = ASSETS_PATH / "flows" / "escalation_summary.json"
 
 # What a prompt reads as {{$.Custom.<key>}} unless a flow sets its own session data.
 DEFAULT_SESSION_DATA = {
@@ -38,8 +42,19 @@ DEFAULT_SESSION_DATA = {
     "customer_address": "$.CustomerEndpoint.Address",
 }
 
-# Where a flow finds the tool with which the agent gave the contact back.
+# Where a flow finds the tool with which the agent gave the contact back, and
+# what the agent gave that tool: each input under its name.
 TOOL_ATTRIBUTE = "$.Lex.SessionAttributes.Tool"
+TOOL_INPUT_NAMESPACE = "$.Lex.SessionAttributes."
+
+# Where a flow finds the attributes of its contact. The flow that shows the
+# escalation summary runs for a contact of its own, which Connect gives a
+# copy of the attributes of the call.
+ATTRIBUTE_NAMESPACE = "$.Attributes."
+
+# The view AWS ships for a screen that shows information ("Detail"), as a
+# flow names it: with its version.
+DETAIL_VIEW = "view/detail:1"
 
 # Contact attribute a flow sets to "true" before it transfers its caller to
 # the flow of another experience. That flow then greets the caller with the
@@ -167,10 +182,6 @@ def add_transfers(content: str, transfers: Sequence[Tuple[str, str, str]]) -> st
     return json.dumps(flow, indent=2, ensure_ascii=False)
 
 
-# What Connect takes in the name of a block. It refuses a flow that has a
-# block with parentheses in its name ("Invalid characters in identifier"), and
-# CloudFormation does not say which block or why. Letters, digits, spaces and
-# hyphens are in the names of the flows that are deployed.
 # What Connect is known to take in the name of a block. It refuses a
 # parenthesis ("Invalid characters in identifier"), and CloudFormation does
 # not pass that message on.
@@ -283,6 +294,156 @@ def add_call_memory(
         branch["NextAction"] = remember
 
     return json.dumps(flow, indent=2, ensure_ascii=False)
+
+
+def escalation_attributes(summary: ConnectPatternProps.EscalationSummary, experience: str) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """What a flow keeps of a call it passes to a person, as contact
+    attributes: (what the agent gave the tool and who the agent was, what
+    else the flow knows). Each maps the name of an attribute to where the
+    flow finds its value."""
+    said = {
+        summary.PREFIX + name: TOOL_INPUT_NAMESPACE + name for name in (summary.REASON, *summary.INPUTS)
+    }
+    said[summary.ESCALATED_BY] = experience
+
+    return said, {summary.attribute_of(label): reference for label, reference in summary.also.items()}
+
+
+def add_escalation_summary(
+        content: str, summary: ConnectPatternProps.EscalationSummary, summary_flow_arn: str, summary_flow_name: str,
+        experience: str, escalates: str,
+) -> str:
+    """Make a rendered flow keep what its agent said of a call it passes to
+    a person, and have the agent workspace show it to that person.
+
+    Where the flow branches on the tool ``escalates``, it first copies what
+    the agent gave the tool to attributes of the contact, with the name of
+    the experience, then what else the summary shows (``summary.also``), and
+    names the flow ``summary_flow_arn`` as the one the agent workspace runs
+    when the call is offered to a person. Then it goes on as it did. It goes
+    on the same when one of these blocks fails: the caller reaches the queue.
+
+    A value the flow does not have (a caller without a customer profile has
+    no name) is kept as an empty attribute, and the panel shows nothing for it.
+    """
+    flow = json.loads(content)
+    checks = [
+        action for action in flow["Actions"]
+        if action["Type"] == "Compare" and action["Parameters"].get("ComparisonValue") == TOOL_ATTRIBUTE
+    ]
+    branches = [
+        branch for check in checks for branch in check["Transitions"]["Conditions"] if branch["Condition"]["Operands"] == [escalates]
+    ]
+
+    if len(branches) != 1:
+        raise ValueError(
+            f"A flow with an escalation summary needs one branch for the tool {escalates} in a block that branches on "
+            f"{TOOL_ATTRIBUTE}; the contact flow template has {len(branches)}."
+        )
+
+    (branch,) = branches
+    said, also = escalation_attributes(summary, experience)
+    metadata = flow.setdefault("Metadata", {}).setdefault("ActionMetadata", {})
+    place = metadata.get(checks[0]["Identifier"], {}).get("position", {"x": 0, "y": 0})
+    noted = [("Note the escalation", said)] + ([("Note the customer", also)] if also else [])
+    names = [name for name, _ in noted] + ["Set the agent screen", branch["NextAction"]]
+
+    for number, (name, attributes) in enumerate(noted):
+        dynamic = [attribute for attribute, value in attributes.items() if value.startswith("$.")]
+        flow["Actions"].append({
+            "Parameters": {"Attributes": attributes, "TargetContact": "Current"},
+            "Identifier": name,
+            "Type": "UpdateContactAttributes",
+            "Transitions": {"NextAction": names[number + 1], "Errors": [{"NextAction": names[number + 1], "ErrorType": "NoMatchingError"}]},
+        })
+        metadata[name] = {
+            "position": {"x": place["x"] + 300 * (number + 1), "y": place["y"] + 700},
+            "isFriendlyName": True,
+            "parameters": {"Attributes": {attribute: {"useDynamic": True} for attribute in dynamic}},
+            "dynamicParams": dynamic,
+        }
+
+    flow["Actions"].append({
+        "Parameters": {"EventHooks": {"DefaultAgentUI": summary_flow_arn}},
+        "Identifier": names[-2],
+        "Type": "UpdateContactEventHooks",
+        "Transitions": {"NextAction": names[-1], "Errors": [{"NextAction": names[-1], "ErrorType": "NoMatchingError"}]},
+    })
+    metadata[names[-2]] = {
+        "position": {"x": place["x"] + 300 * (len(noted) + 1), "y": place["y"] + 700},
+        "isFriendlyName": True,
+        "parameters": {"EventHooks": {"DefaultAgentUI": {"displayName": summary_flow_name}}},
+        "contactFlow": {"text": summary_flow_name, "id": summary_flow_arn},
+    }
+    branch["NextAction"] = names[0]
+
+    return json.dumps(flow, indent=2, ensure_ascii=False)
+
+
+def escalation_summary_view(summary: ConnectPatternProps.EscalationSummary) -> dict:
+    """What the Detail view is given to show the summary of a call: a bar
+    with what is read at a glance, the agent's summary as the text of the
+    page, and a list with the reason and whatever else the flow knows.
+
+    Each value is read from an attribute of the contact. A plain text section
+    is left out on purpose: the workspace shows it in a font of its own."""
+    def attribute(name):
+        return ATTRIBUTE_NAMESPACE + name
+
+    return {
+        "Heading": summary.heading,
+        "Description": attribute(summary.PREFIX + "summary"),
+        "AttributeBar": [
+            {"Label": summary.labels["customer_intent"], "Value": attribute(summary.PREFIX + "customer_intent")},
+            {"Label": summary.labels["sentiment"], "Value": attribute(summary.PREFIX + "sentiment")},
+            {"Label": summary.labels["experience"], "Value": attribute(summary.ESCALATED_BY)},
+        ],
+        "Sections": [{"Items": [
+            {"Label": summary.labels["reason"], "Value": attribute(summary.PREFIX + summary.REASON)},
+            *({"Label": label, "Value": attribute(summary.attribute_of(label))} for label in summary.also),
+        ]}],
+    }
+
+
+def escalation_summary_content(summary: ConnectPatternProps.EscalationSummary, name: str, partition: str, region: str) -> str:
+    """The flow that shows the summary of a call, as Connect takes it."""
+    return render_flow_template(ESCALATION_SUMMARY_FLOW_PATH.read_text(), {
+        "CONTACT_FLOW_NAME": name,
+        "VIEW_ARN": f"arn:{partition}:connect:{region}:aws:{DETAIL_VIEW}",
+        "SECONDS": str(summary.seconds),
+        "VIEW_DATA": escalation_summary_view(summary),
+    })
+
+
+def create_escalation_summary_flow(
+        scope: Construct,
+        instance: ConnectInstance,
+        summary: ConnectPatternProps.EscalationSummary,
+        name: str,
+) -> connect.CfnContactFlow:
+    """What the agent workspace shows the person a call is offered to: one
+    panel, the summary of the call, for as long as ``summary.seconds``.
+
+    The flows of the experiences name this flow as the one to run when a
+    call they pass on reaches a person ("default flow for agent UI").
+    Connect runs it as a contact of its own, which has a copy of the
+    attributes of the call: that is where the panel reads from.
+    """
+    content = escalation_summary_content(summary, name, Aws.PARTITION, Stack.of(scope).region)
+
+    flow = connect.CfnContactFlow(
+        scope, "EscalationSummaryFlow",
+        description=content_fingerprint(Stack.of(scope), content),
+        instance_arn=instance.attr_arn,
+        name=name,
+        content=content,
+        type="CONTACT_FLOW",
+        state="ACTIVE",
+    )
+
+    depend_on_instance(instance, flow)
+
+    return flow
 
 
 def add_known_callers(content: str, name: str, flow_arn: str, field: str) -> str:

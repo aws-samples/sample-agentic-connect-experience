@@ -10,7 +10,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Union
 
 from aws_cdk import (
     SecretValue,
@@ -88,6 +88,38 @@ def _default_hours_of_operation() -> List[connect.CfnHoursOfOperation.HoursOfOpe
         )
         for day in WEEKDAYS
     ]
+
+
+def check_tool_inputs(tool_name: str, schema) -> None:
+    """Refuse a tool whose input schema would not reach Connect as written.
+
+    The schema of a tool is part of the agent, and CloudFormation hands a
+    number in it to Connect as text: ``"maxLength": 500`` arrived as
+    ``"maxLength": "500"``. Connect stored the tool, and the agent failed on
+    every reply from then on, every call with it ("There was an
+    orchestration error"; seen in a deployment, December 2026). The same
+    agent with the number as a number answered. So a schema with a number in
+    it is refused here, when the app is synthesized, and so is one with a
+    true or false, which is not text either (not seen: a precaution).
+    """
+    def not_text(value, path=""):
+        if isinstance(value, (bool, int, float)):
+            yield f"{path} ({json.dumps(value)})"
+        elif isinstance(value, dict):
+            for key, inner in value.items():
+                yield from not_text(inner, f"{path}.{key}" if path else str(key))
+        elif isinstance(value, (list, tuple)):
+            for number, inner in enumerate(value):
+                yield from not_text(inner, f"{path}[{number}]")
+
+    found = list(not_text(schema))
+
+    if found:
+        raise ValueError(
+            f"The input schema of the tool {tool_name} has a number or a true/false at {', '.join(found)}. CloudFormation "
+            "hands Connect such a value as text, Connect stores the tool all the same, and the agent then fails on every "
+            "reply. Leave it out of the schema and say it in the description (\"500 characters at most\")."
+        )
 
 
 @dataclass
@@ -195,6 +227,9 @@ class ConnectPatternProps:
                 if not self.definition.get(key):
                     raise ValueError(f"The tool schema '{self.schema}' gives '{self.name}' no {key}.")
 
+            # What the agent is told the tool takes goes through CloudFormation.
+            check_tool_inputs(self.name, self.definition["inputSchema"])
+
     @dataclass
     class Agent:
         """An orchestration AI agent. Only ``type='ORCHESTRATION'`` is supported."""
@@ -291,6 +326,126 @@ class ConnectPatternProps:
             """Where a flow reads the last call from, for ``session_data``."""
             return f"$.Customer.Attributes.{self.attribute}"
 
+    @dataclass
+    class EscalationSummary:
+        """Tell the person who takes a call from an AI agent what it is about.
+
+        An agent passes a caller to a person with its ``Escalate`` tool. With
+        a summary, the tool asks the agent for more than a reason: what the
+        customer wants, what was said and tried, and the customer's mood. The
+        flow keeps what the agent gave in attributes of the contact
+        (``escalation_reason``, ``escalation_customer_intent``,
+        ``escalation_summary``, ``escalation_sentiment``, and
+        ``escalated_by`` with the name of the experience), and the agent
+        workspace shows them in a panel next to the call, from the moment
+        the call is offered to the person.
+
+        ``also`` is what else the panel shows, as ``{label: where a flow
+        finds it}``: ``{"Customer": "$.Customer.FirstName", "Last call":
+        memory.reference}``. Each is kept in an attribute named after its
+        label (``escalation_customer``, ``escalation_last_call``).
+
+        ``language`` is the language the agent writes in for the person. Left
+        out, it writes in the language it speaks with the customer.
+
+        ``heading`` is the title of the panel, ``labels`` what its four fixed
+        entries are called (to change one: ``labels={"sentiment":
+        "Customer mood"}``), and ``seconds`` how long the panel stays.
+
+        The panel shows in the agent workspace of Connect, not in the Contact
+        Control Panel, to people whose security profile has "Agent
+        Applications - Custom views". The pattern needs an escalation queue.
+        """
+
+        # The attributes of the contact start with this.
+        PREFIX = "escalation_"
+        # The attribute with the name of the experience whose agent passed the caller on.
+        ESCALATED_BY = "escalated_by"
+        # What the customer's mood is one of.
+        SENTIMENTS = ("positive", "neutral", "frustrated")
+        # What the tool asks the agent for, besides the reason it always asks
+        # for. Each is a text with a description and nothing else: what a
+        # value may be is said in words. The example of the Connect guide
+        # limits the summary with "maxLength": 500. A number in the schema of
+        # a tool does not survive CloudFormation (it reaches Connect as the
+        # text "500"), and an agent with such a tool fails on every reply:
+        # see ``check_tool_inputs``.
+        INPUTS = {
+            "customer_intent": {"type": "string", "description": "What the customer wants, in a brief phrase"},
+            "summary": {
+                "type": "string",
+                "description": ("For the person who takes over: what the customer asked for and what you did or tried, "
+                                "in two or three sentences, 500 characters at most"),
+            },
+            "sentiment": {
+                "type": "string",
+                "description": "The customer's mood during the conversation. One of these words: " + ", ".join(SENTIMENTS),
+            },
+        }
+        # The inputs the agent writes in a language: the mood is one of three words.
+        WRITTEN = ("customer_intent", "summary")
+        REASON = "reason"
+        LABELS = {
+            "customer_intent": "Wants",
+            "sentiment": "Mood",
+            "experience": "Passed on by",
+            "reason": "Why a person",
+        }
+
+        heading: str = "Passed on by an AI agent"
+        also: Mapping[str, str] = field(default_factory=dict)
+        language: Optional[str] = None
+        seconds: int = 3600
+        labels: Mapping[str, str] = field(default_factory=dict)
+
+        def __post_init__(self):
+            unknown = sorted(set(self.labels) - set(self.LABELS))
+
+            if unknown:
+                raise ValueError(f"The panel has no entry called {', '.join(unknown)} to label. It has: {', '.join(self.LABELS)}.")
+
+            self.labels = {**self.LABELS, **self.labels}
+
+            if not 60 <= self.seconds <= 86400:
+                raise ValueError("seconds: a panel stays between a minute (60) and a day (86400).")
+
+            taken = {self.PREFIX + name for name in (self.REASON, *self.INPUTS)}
+
+            for label, reference in self.also.items():
+                attribute = self.attribute_of(label)
+
+                if not reference.startswith("$."):
+                    raise ValueError(
+                        f"also['{label}'] is '{reference}': it has to be where a flow finds the value, such as $.Customer.FirstName."
+                    )
+
+                if attribute == self.PREFIX or attribute in taken:
+                    raise ValueError(
+                        f"also['{label}'] would be kept in the contact attribute '{attribute}', which "
+                        + ("has no name of its own" if attribute == self.PREFIX else "is taken")
+                        + ". Give it another label."
+                    )
+
+                taken.add(attribute)
+
+        @classmethod
+        def attribute_of(cls, label: str) -> str:
+            """The contact attribute something the panel shows is kept in."""
+            return cls.PREFIX + re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+
+        @property
+        def tool_inputs(self) -> Dict[str, dict]:
+            """What the ``Escalate`` tool asks the agent for besides the
+            reason, as the properties of a JSON schema."""
+            return {
+                name: {**schema, "description": self.in_language(schema["description"]) if name in self.WRITTEN else schema["description"]}
+                for name, schema in self.INPUTS.items()
+            }
+
+        def in_language(self, description: str) -> str:
+            """A description of something the agent writes, with the language to write it in."""
+            return f"{description}. Write it in {self.language}" if self.language else description
+
     instance: Instance
     lex_bot: LexBot
     country_code_detection_fallback: str
@@ -304,6 +459,8 @@ class ConnectPatternProps:
     voice: Optional[VoiceProfile] = None
     # Remember each customer's last call. Off when left out.
     call_memory: Optional[CallMemory] = None
+    # Tell the person who takes an escalated call what it is about. Off when left out.
+    escalation_summary: Optional[EscalationSummary] = None
 
     def __post_init__(self):
         if self.voice_provider not in SUPPORTED_VOICE_PROVIDERS:
@@ -316,4 +473,10 @@ class ConnectPatternProps:
             self.voice = VoiceProfile(provider=self.voice_provider)
         else:
             self.voice_provider = self.voice.provider
+
+        if self.escalation_summary and not self.escalation_queue:
+            raise ValueError(
+                "escalation_summary is for the person who takes a call from an AI agent, and without escalation_queue "
+                "no call reaches a person. Give the pattern an escalation queue too."
+            )
 

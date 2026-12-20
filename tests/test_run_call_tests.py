@@ -123,10 +123,12 @@ class Deployment:
     looks, and one simulated call with its trace."""
 
     def __init__(self, spans=GOOD_CALL, records=None, ends="PASSED", looks=2, ended_with="CONTACT_FLOW_DISCONNECT",
-                 session_arn=SESSION_ARN, cases=(), refuse=(), queued=False, calls=None):
+                 session_arn=SESSION_ARN, cases=(), refuse=(), queued=False, calls=None, attributes=None):
         # What is different about a call, by its number: {1: {"spans": ..., "ended_with": ...}}.
         self.different = calls or {}
         self.queued = queued
+        # What the flows kept on the contact of a call.
+        self.attributes = {"country_code": "+34"} if attributes is None else attributes
         self.spans, self.records = list(spans), _records() if records is None else records
         self.ends, self.looks, self.ended_with, self.session_arn = ends, looks, ended_with, session_arn
         self.cases = {name: f"old-{number}" for number, name in enumerate(cases)}
@@ -215,6 +217,8 @@ class Deployment:
             "list_test_case_execution_records": self._answer("list_test_case_execution_records", self._records_page),
             "stop_test_case_execution": self._answer("stop_test_case_execution", lambda **_: {}),
             "describe_contact": self._answer("describe_contact", self._contact),
+            "get_contact_attributes": self._answer("get_contact_attributes", lambda InitialContactId, **_: {
+                "Attributes": dict(self._of(InitialContactId[-1], "attributes"))}),
         })
         agent = {"assistantId": ASSISTANT_ID, "assistantArn": ASSISTANT_ARN, "type": "ORCHESTRATION", "visibilityStatus": "SAVED"}
         tools = {
@@ -349,6 +353,9 @@ def test_a_test_file_with_the_least_in_it(script):
     ({"expect": {"ended_by": "nobody"}}, "'expect.ended_by' is \"agent\" or \"caller\""),
     ({"expect": {"given": ["last_call"]}}, "'expect.given' names experiences, and for each the session variables"),
     ({"expect": {"given": {"Orders": "last_call"}}}, "'expect.given' names experiences, and for each the session variables"),
+    ({"expect": {"contact_attributes": ["escalated_by"]}}, "'expect.contact_attributes' names attributes of the contact"),
+    ({"expect": {"contact_attributes": {"escalated_by": False}}}, "'expect.contact_attributes' names attributes of the contact"),
+    ({"expect": {"contact_attributes": {"escalated_by": 3}}}, "'expect.contact_attributes' names attributes of the contact"),
 ])
 def test_a_test_file_that_is_wrong_is_said_before_anything_is_called(script, tmp_path, change, problem):
     assert any(problem in found for found in script.problems_of({**TEST, **change}))
@@ -406,6 +413,9 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
     by_id = {test["id"]: test for test in tests}
 
     assert any("last_call.py {caller} --says ChargerDoctor" in command for command in by_id["charger_error"]["after"])
+    # With the code as it is written: what an agent gives a tool is not spoken ("E-zero-zero-eight" was written down once).
+    assert any("last_call.py {caller} --says E008" in command for command in by_id["charger_error"]["after"])
+    assert by_id["error_comes_back"]["expect"]["contact_attributes"]["escalation_reason"] == "E008"
     assert any("last_call.py {caller} --days-ago 1 --set" in command for command in by_id["error_comes_back"]["before"])
     # Whether the last call reached the agents is read from the call itself, not guessed from what they did:
     # both agents of the call that comes back were given it, and a customer's first call has none.
@@ -416,6 +426,18 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
     assert "no sabes qué hicieron" in by_id["error_comes_back"]["goal"] and "reinici" not in by_id["error_comes_back"]["goal"]
     assert by_id["error_comes_back"]["expect"]["says"] == ["reinici"]
     assert by_id["error_comes_back"]["expect"]["uses"] == ["TransferToChargerDoctor", "GET_CHARGER_STATUS", "Escalate"]
+    # What the person who takes an escalated call is shown is kept on the contact: what the agent said of the call,
+    # which experience it was, and for a customer what the flow knows of them.
+    said = {"escalation_reason", "escalation_customer_intent", "escalation_summary", "escalation_sentiment"}
+
+    for name, by in (("safety_escalation", "CustomerSupport"), ("error_comes_back", "ChargerDoctor")):
+        kept = by_id[name]["expect"]["contact_attributes"]
+
+        assert kept["escalated_by"] == by and said <= set(kept), name
+
+    assert by_id["error_comes_back"]["expect"]["contact_attributes"]["escalation_customer"] == "Carmen"
+    # The last call the person is shown is the one before this one: it is noted before this call is written down.
+    assert by_id["error_comes_back"]["expect"]["contact_attributes"]["escalation_last_call"] == "E008"
     # A call that is passed to a person is written down too, and as that.
     assert any('last_call.py {caller} --says "ChargerDoctor, passed to a person"' in command for command in by_id["error_comes_back"]["after"])
 
@@ -486,14 +508,45 @@ def test_a_check_of_what_an_agent_was_given_says_what_it_saw(script):
     }
 
 
+def test_a_check_of_what_the_contact_keeps_says_what_it_saw(script):
+    happened = {**script.what_happened(GOOD_CALL, {}), "attributes": {"escalated_by": "Orders", "escalation_customer": "", "escalation_summary": "Wants a pizza."}}
+    expect = {"outcome": False, "contact_attributes": {
+        "escalated_by": "Orders", "escalation_summary": True, "escalation_customer": True, "escalation_account": "12"}}
+
+    assert {check["check"]: (check["passed"], check["seen"]) for check in script.checks_of({"expect": expect}, "PASSED", [], {}, happened)} == {
+        'the contact has escalated_by with "Orders"': (True, "escalated_by = Orders"),
+        "the contact has escalation_summary": (True, "escalation_summary = Wants a pizza."),
+        # A value the flow did not have is kept as an empty attribute.
+        "the contact has escalation_customer": (False, "escalation_customer is empty"),
+        'the contact has escalation_account with "12"': (False, "the contact has no escalation_account"),
+    }
+
+
+def test_what_the_flows_kept_on_the_contact_is_read_with_the_call(script, tmp_path):
+    kept = {"escalated_by": "Orders", "escalation_summary": "Wants a pizza without onions."}
+    deployment = Deployment(spans=ESCALATED, queued=True, ends="IN_PROGRESS", attributes=kept)
+    expect = {**PASSED_ON, "contact_attributes": {"escalated_by": "Orders", "escalation_summary": "onions"}}
+    results, _ = _run(script, tmp_path, deployment, pizza={**TEST, "expect": expect})
+
+    assert results["pizza"]["passed"] is True and results["pizza"]["happened"]["attributes"] == kept
+    assert deployment.made("get_contact_attributes") == [{"InstanceId": INSTANCE_ID, "InitialContactId": results["pizza"]["contact_id"]}]
+
+    # A call no agent answered still has its attributes read.
+    silent = Deployment(session_arn=None, records=_records(met=False), ends="FAILED", attributes={"country_code": "+1"})
+    results, _ = _run(script, tmp_path, silent)
+
+    assert results["pizza"]["happened"]["attributes"] == {"country_code": "+1"} and results["pizza"]["happened"]["tools"] == []
+
+
 def test_a_tool_is_called_what_its_authors_called_it(script):
     assert script.name_of({"toolName": PLACE_ORDER, "toolId": "gateway_orders-gw-1a2b3c__PLACE_ORDER"}) == "PLACE_ORDER"
     assert script.name_of({"toolName": "Retrieve", "toolId": "aws_service__qconnect_Retrieve"}) == "Retrieve"
     assert script.name_of({"toolName": "Complete"}) == "Complete"
 
 
-def _checks(script, expect, spans=GOOD_CALL, status="PASSED", records=None, ended_with="CONTACT_FLOW_DISCONNECT", queued=False):
-    happened = script.what_happened(spans, {PLACE_ORDER: "PLACE_ORDER"})
+def _checks(script, expect, spans=GOOD_CALL, status="PASSED", records=None, ended_with="CONTACT_FLOW_DISCONNECT", queued=False,
+            attributes=None):
+    happened = {**script.what_happened(spans, {PLACE_ORDER: "PLACE_ORDER"}), "attributes": attributes or {}}
     records = script_records(records)
     contact = {"DisconnectReason": ended_with, **({"QueueInfo": {"Id": "queue-1"}} if queued else {})}
 
@@ -543,6 +596,18 @@ SILENT_END = _spans(
     ({"given": {"Orders": {"last_call": "margarita", "customer_name": "Ana"}}},
      {"spans": _told(GOOD_CALL, "Orders", last_call=LAST_ORDER, customer_name="Ana García")},
      {"spans": _told(GOOD_CALL, "Orders", last_call=LAST_ORDER, customer_name="(none)")}),
+    # What the flows kept on the contact: the words are in the attribute, whatever their case...
+    ({"contact_attributes": {"escalated_by": "orders"}}, {"attributes": {"escalated_by": "Orders"}}, {"attributes": {"escalated_by": "Desk"}}),
+    ({"contact_attributes": {"escalation_summary": "PIZZA"}}, {"attributes": {"escalation_summary": "Wants a pizza without onions."}},
+     {"attributes": {"escalation_summary": ""}}),
+    ({"contact_attributes": {"escalation_summary": "pizza"}}, {"attributes": {"escalation_summary": "Wants a pizza."}}, {}),
+    # ... or, with true, the attribute has a value at all.
+    ({"contact_attributes": {"escalation_summary": True}}, {"attributes": {"escalation_summary": "Wants a pizza."}},
+     {"attributes": {"escalation_summary": "  "}}),
+    ({"contact_attributes": {"escalation_summary": True}}, {"attributes": {"escalation_summary": "x"}}, {"attributes": {"other": "x"}}),
+    # Every attribute named must be there.
+    ({"contact_attributes": {"escalated_by": "Orders", "escalation_sentiment": True}},
+     {"attributes": {"escalated_by": "Orders", "escalation_sentiment": "neutral"}}, {"attributes": {"escalated_by": "Orders"}}),
     ({"ended_by": "agent"}, {}, {"ended_with": "CUSTOMER_DISCONNECT"}),
     ({"ended_by": "caller"}, {"ended_with": "CUSTOMER_DISCONNECT"}, {}),
     # Connect's own verdict, checked unless a test says not to.

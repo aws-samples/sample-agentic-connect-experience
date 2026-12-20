@@ -42,6 +42,18 @@ SESSION_DATA = {
 }
 SESSION_VARIABLES = tuple(SESSION_DATA)
 
+# What the person who takes a call from an agent of the sample is shown about
+# it, in the agent workspace: what the agent says of the call as it passes it
+# on (what the customer wants, a summary, their mood, why a person), and what
+# the flow knows of the caller. The shared stack switches it on.
+ESCALATION_SUMMARY = ConnectPatternProps.EscalationSummary(
+    also={
+        "Customer": SESSION_DATA["customer_name"],
+        "Account": SESSION_DATA["account_number"],
+        "Last call": CALL_MEMORY.reference,
+    },
+)
+
 
 def read_json(path: Path) -> dict:
     return json.loads(path.read_text())

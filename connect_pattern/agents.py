@@ -46,7 +46,7 @@ from constructs import Construct
 from ._common import ASSETS_PATH, LAMBDA_RUNTIME
 from .instance import ConnectInstance, depend_on_instance, instance_resources
 from .mcp_tools import RegisteredMcpTool
-from .props import ConnectPatternProps
+from .props import ConnectPatternProps, check_tool_inputs
 
 # Errors of a "disassociate" call that mean there was no association to remove.
 _NOTHING_TO_UNDO = "InvalidParameterException|InvalidRequestException|ResourceNotFoundException"
@@ -91,9 +91,30 @@ def _reason(description: str) -> dict:
     }
 
 
-def _return_to_control_tools() -> List[wisdom.CfnAIAgent.ToolConfigurationProperty]:
+_ESCALATION_REASON = "Why the customer needs a human agent, in one sentence"
+
+
+def escalation_inputs(summary: Optional[ConnectPatternProps.EscalationSummary] = None) -> dict:
+    """What the tool that passes a caller to a person takes: a reason, and
+    with a summary what the person who takes the call is told as well. The
+    flow finds each of them under its name in the Lex session attributes."""
+    if not summary:
+        return _reason(_ESCALATION_REASON)
+
+    schema = _reason(summary.in_language(_ESCALATION_REASON))
+    schema["properties"].update(summary.tool_inputs)
+    schema["required"] += list(summary.tool_inputs)
+    check_tool_inputs(ESCALATE_TOOL, schema)
+
+    return schema
+
+
+def _return_to_control_tools(
+        escalation_summary: Optional[ConnectPatternProps.EscalationSummary] = None,
+) -> List[wisdom.CfnAIAgent.ToolConfigurationProperty]:
     """The two reserved tools, in the shape the agents AWS ships have them:
-    a name, a type and a reason, and no tool ID."""
+    a name, a type and a reason, and no tool ID. With an escalation summary,
+    the one that passes the caller to a person takes more than a reason."""
     return [
         wisdom.CfnAIAgent.ToolConfigurationProperty(
             tool_name=COMPLETE_TOOL,
@@ -111,7 +132,7 @@ def _return_to_control_tools() -> List[wisdom.CfnAIAgent.ToolConfigurationProper
             instruction=wisdom.CfnAIAgent.ToolInstructionProperty(
                 instruction="Use this tool when the customer is frustrated, requests a human agent, or the issue cannot be resolved autonomously."
             ),
-            input_schema=_reason("Why the customer needs a human agent, in one sentence"),
+            input_schema=escalation_inputs(escalation_summary),
         ),
     ]
 
@@ -181,6 +202,7 @@ def create_agent(
         kb_association: Optional[wisdom.CfnAssistantAssociation] = None,
         name_suffix: str = "",
         transfers: Sequence[Tuple[str, str]] = (),
+        escalation_summary: Optional[ConnectPatternProps.EscalationSummary] = None,
 ) -> Tuple[wisdom.CfnAIAgent, wisdom.CfnAIAgentVersion]:
     """Returns the agent and the version of it that is published when it is
     created. Calls run the agent as it was last saved.
@@ -190,8 +212,11 @@ def create_agent(
 
     ``transfers`` are the experiences the agent can transfer its caller to:
     ``(name of the experience, when to transfer)`` of each. The agent gets
-    one tool for each."""
-    tool_configurations = _return_to_control_tools()
+    one tool for each.
+
+    With an ``escalation_summary``, the tool that passes the caller to a
+    person asks the agent for what that person is told."""
+    tool_configurations = _return_to_control_tools(escalation_summary)
     tool_configurations.extend(_transfer_tool(experience, when) for experience, when in transfers)
     tool_configurations.extend(_mcp_tool(tool) for tool in mcp_tools)
 

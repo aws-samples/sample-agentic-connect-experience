@@ -26,7 +26,7 @@ from aws_cdk import (
 from constructs import Construct
 
 from .assistant import create_assistant
-from .contact_flows import create_queue_hold_flow
+from .contact_flows import create_escalation_summary_flow, create_queue_hold_flow
 from .functions import create_call_memory_function, create_country_code_extractor, create_session_data_updater
 from .instance import (
     claim_phone_number,
@@ -107,6 +107,10 @@ class ConnectPattern(Construct):
         self.escalation_queue: Optional[connect.CfnQueue] = None
         self.escalation_routing_profile: Optional[connect.CfnRoutingProfile] = None
         self.escalation_hold_flow: Optional[connect.CfnContactFlow] = None
+        # What the person who takes an escalated call is told about it, and
+        # the flow that shows it to them. None when the pattern has no summary.
+        self.escalation_summary = props.escalation_summary
+        self.escalation_summary_flow: Optional[connect.CfnContactFlow] = None
 
         if props.phone_number:
             self.phone_number = claim_phone_number(self, self.instance, props.phone_number)
@@ -139,6 +143,14 @@ class ConnectPattern(Construct):
                 ),
                 prompt_name=props.escalation_queue.hold_prompt,
             )
+
+            # What the agent workspace shows the person who gets the call.
+            # The flows of the experiences name this flow when they escalate.
+            if self.escalation_summary:
+                self.escalation_summary_flow = create_escalation_summary_flow(
+                    self, self.instance, self.escalation_summary,
+                    name=f"{props.escalation_queue.name} summary",
+                )
 
         if props.admin_user:
             create_admin_user(
