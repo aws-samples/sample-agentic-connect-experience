@@ -1,4 +1,6 @@
-"""The two Lambda functions every contact flow of the pattern invokes."""
+"""The Lambda functions the contact flows of the pattern invoke: two that
+every flow invokes, and one that writes down how a call ended when the
+pattern remembers calls."""
 
 from aws_cdk import (
     Duration,
@@ -66,6 +68,24 @@ def create_session_data_updater(scope: Construct, instance: ConnectInstance) -> 
                 f"arn:aws:wisdom:{stack.region}:{stack.account}:session/*/*",
             ],
         )
+    )
+
+    _allow_contact_flows_to_invoke(scope, instance, function)
+
+    return function
+
+
+def create_call_memory_function(scope: Construct, instance: ConnectInstance, domain_name: str) -> _lambda.Function:
+    """Function that writes how a call ended on the caller's customer profile
+    (``ConnectPatternProps.CallMemory``). The caller grants it the profiles."""
+    function = _lambda.Function(
+        scope, "FuncRememberCall",
+        runtime=LAMBDA_RUNTIME,
+        handler="index.handler",
+        code=_lambda.Code.from_asset(str(ASSETS_PATH / "func_remember_call")),
+        timeout=Duration.seconds(8),
+        memory_size=256,
+        environment={"DOMAIN_NAME": domain_name},
     )
 
     _allow_contact_flows_to_invoke(scope, instance, function)

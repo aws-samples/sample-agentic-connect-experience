@@ -25,7 +25,9 @@ from connect_pattern import (
     VoiceProfile,
 )
 from connect_pattern.agents import transfer_tool_name
-from connect_pattern.contact_flows import AGENTIC_VOICE_FLOW_PATH, profile_fields, render_flow_template
+from connect_pattern.contact_flows import (
+    AGENTIC_VOICE_FLOW_PATH, add_call_memory, check_block_names, profile_fields, render_flow_template,
+)
 from connect_pattern.prompts import NO_VALUE, accepts_message_prefill, voice_agent_prompt, without_message_prefill
 from stacks import ChargerDoctorStack, CustomerSupportStack, FrontDoorStack, SharedStack, SignUpStack, TechnicianVisitStack
 from stacks.common import AGENT_MODEL_ID
@@ -1689,6 +1691,200 @@ def test_the_flow_keeps_the_profile_fields_the_session_data_reads(app):
     }
 
 
+# --- Remembering calls -------------------------------------------------------------------
+
+def _remembering(app, **memory):
+    stack, pattern = _pattern(app, call_memory=ConnectPatternProps.CallMemory(**memory))
+
+    return stack, pattern
+
+
+def test_a_pattern_remembers_no_calls_unless_asked(app):
+    stack, pattern = _pattern(app)
+    _experience(stack, pattern)
+    template = Template.from_stack(stack)
+
+    assert pattern.call_memory is None and pattern.call_memory_func is None
+    assert not [action for action in _flow(template, "Orders")["Actions"] if action["Identifier"].startswith("Remember")]
+    assert not [name for name in template.find_resources("AWS::Lambda::Function") if name.startswith("ConnectPatternFuncRememberCall")]
+
+
+def test_a_flow_writes_down_how_a_call_ended_before_it_ends(app):
+    """Where the agent gives the call back for good, with the reason it gave:
+    that is what the next call of the customer is told."""
+    stack, pattern = _remembering(app)
+    _experience(stack, pattern, "Orders")
+    template = Template.from_stack(stack)
+    flow = _flow(template, "Orders")
+
+    check = _action(flow, "Compare", "Check contact attributes")
+    branches = {branch["Condition"]["Operands"][0]: branch["NextAction"] for branch in check["Transitions"]["Conditions"]}
+
+    assert branches == {"Complete": "Remember the Complete call", "Escalate": "Remember the Escalate call"}
+
+    for tool, then in (("Complete", "Disconnect 2"), ("Escalate", "Set hold flow")):
+        remember = _action_by_id(flow, f"Remember the {tool} call")
+
+        assert remember["Type"] == "InvokeLambdaFunction"
+        assert remember["Parameters"]["LambdaFunctionARN"] == "REFERENCE"
+        assert remember["Parameters"]["LambdaInvocationAttributes"] == {
+            # What the agent gave as its reason, and who is calling.
+            "summary": "$.Lex.SessionAttributes.reason", "profile_id": "$.Customer.ProfileId",
+            "customer_address": "$.CustomerEndpoint.Address",
+            "experience": "Orders", "ended_with": tool, "escalated_with": "Escalate", "attribute": "LastContact",
+        }
+        assert remember["Parameters"]["ResponseValidation"] == {"ResponseType": "STRING_MAP"}
+        # The call ends as it would have, whether the call was written down or not.
+        assert remember["Transitions"] == {"NextAction": then, "Errors": [{"NextAction": then, "ErrorType": "NoMatchingError"}]}
+        assert flow["Metadata"]["ActionMetadata"][f"Remember the {tool} call"]["dynamicMetadata"]["summary"] is True
+
+    # Every block of the flow is still one the flow leads to.
+    reached = {target for action in flow["Actions"] for target in _targets(action)} | {flow["StartAction"]}
+
+    assert {action["Identifier"] for action in flow["Actions"]} <= reached
+
+
+def _targets(action):
+    transitions = action.get("Transitions") or {}
+
+    return [transitions.get("NextAction")] + [
+        branch["NextAction"] for kind in ("Conditions", "Errors") for branch in transitions.get(kind, [])
+    ]
+
+
+def test_the_function_that_writes_a_call_down_may_write_on_the_profiles_and_be_invoked_by_flows(app):
+    stack, pattern = _remembering(app)
+    template = Template.from_stack(stack)
+    name, function = _only(template, "AWS::Lambda::Function", lambda name, _: name.startswith("ConnectPatternFuncRememberCall"))
+
+    # It writes in the domain the flows look callers up in.
+    domain = _only(template, "AWS::CustomerProfiles::Domain")[1]["Properties"]["DomainName"]
+
+    assert function["Properties"]["Environment"]["Variables"] == {"DOMAIN_NAME": domain}
+
+    statements = [
+        statement
+        for policy in template.find_resources("AWS::IAM::Policy").values()
+        if policy["Properties"]["Roles"] == [{"Ref": function["Properties"]["Role"]["Fn::GetAtt"][0]}]
+        for statement in policy["Properties"]["PolicyDocument"]["Statement"]
+    ]
+    on_profiles = [statement for statement in statements if statement["Action"] == ["profile:SearchProfiles", "profile:UpdateProfile"]]
+
+    assert len(on_profiles) == 1 and "domains/" in json.dumps(on_profiles[0]["Resource"])
+    # The profiles are encrypted with a key of their own.
+    assert any("kms:Decrypt" in statement["Action"] for statement in statements if isinstance(statement["Action"], list))
+
+    # Connect may invoke it, and the flow designer lists it.
+    template.has_resource_properties("AWS::Lambda::Permission", {
+        "FunctionName": {"Fn::GetAtt": [name, "Arn"]}, "Principal": "connect.amazonaws.com",
+    })
+    template.has_resource_properties("AWS::Connect::IntegrationAssociation", {
+        "IntegrationType": "LAMBDA_FUNCTION", "IntegrationArn": {"Fn::GetAtt": [name, "Arn"]},
+    })
+
+
+def test_an_agent_is_given_the_last_call_as_a_session_variable(app):
+    """The flow keeps the attribute when it looks the caller up, and passes it on."""
+    memory = ConnectPatternProps.CallMemory(attribute="LastCall")
+    stack, pattern = _pattern(app, call_memory=memory)
+
+    assert memory.reference == "$.Customer.Attributes.LastCall"
+
+    _experience(stack, pattern, "Orders", session_data={"language_name": "$.DataTables.LangConfig.language_name", "last_call": memory.reference})
+    flow = _flow(Template.from_stack(stack), "Orders")
+
+    assert _action(flow, "GetCustomerProfile")["Parameters"]["ProfileResponseData"] == ["Attributes.LastCall"]
+    assert _action_by_id(flow, "Update session data")["Parameters"]["LambdaInvocationAttributes"]["last_call"] == "$.Customer.Attributes.LastCall"
+    assert _action_by_id(flow, "Remember the Complete call")["Parameters"]["LambdaInvocationAttributes"]["attribute"] == "LastCall"
+
+
+def test_a_call_that_is_transferred_is_written_down_by_the_flow_it_ends_in(app):
+    stack, pattern = _remembering(app)
+    orders = _experience(stack, pattern, "Orders")
+    _experience(stack, pattern, "Desk", transfers=[Transfer(orders, when="The customer wants to order.")])
+    flow = _flow(Template.from_stack(stack), "Desk")
+
+    check = _action(flow, "Compare", "Check contact attributes")
+    branches = {branch["Condition"]["Operands"][0]: branch["NextAction"] for branch in check["Transitions"]["Conditions"]}
+
+    assert branches == {
+        "Complete": "Remember the Complete call", "Escalate": "Remember the Escalate call",
+        "TransferToOrders": "Mark transfer to Orders",
+    }
+
+
+def test_remembering_calls_is_also_for_an_experience_in_a_stack_of_its_own(app):
+    _, pattern = _remembering(app)
+    stack = cdk.Stack(app, "OrdersStack", env=ENV)
+    _experience(stack, pattern, "Orders")
+    flow = _flow(Template.from_stack(stack), "Orders")
+
+    assert _action_by_id(flow, "Remember the Complete call")["Parameters"]["LambdaFunctionARN"] == "REFERENCE"
+    assert any("FuncRememberCall" in json.dumps(reference) for reference in _flow_references(Template.from_stack(stack), "Orders"))
+
+
+@pytest.mark.parametrize("attribute", ["", "Last Contact", "1st", "a" * 65, "Attributes.Last"])
+def test_the_attribute_a_call_is_kept_in_has_a_plain_name(attribute):
+    with pytest.raises(ValueError, match="cannot name a profile attribute"):
+        ConnectPatternProps.CallMemory(attribute=attribute)
+
+
+def test_the_blocks_of_a_flow_have_names_connect_takes(app):
+    """Connect refused a flow with a block called "Remember the call (Complete)":
+    "Invalid characters in identifier", which CloudFormation does not pass on.
+    Such a name is found when the app is synthesized."""
+    stack, pattern = _remembering(app)
+    orders = _experience(stack, pattern, "Orders")
+    _experience(stack, pattern, "Desk", transfers=[Transfer(orders, when="The customer wants to order.")],
+                known_callers=None)
+    _experience(stack, pattern, "Door", known_callers=KnownCallers(orders))
+
+    for name in ("Orders", "Desk", "Door"):
+        for action in _flow(Template.from_stack(stack), name)["Actions"]:
+            assert re.fullmatch(r"[A-Za-z0-9 -]+", action["Identifier"]), action["Identifier"]
+
+    assert check_block_names(json.dumps({"Actions": [{"Identifier": "Set voice-dDEVhDt1gD"}]}))
+
+    for refused in ("Remember the call (Complete)", "Transfer to Orders.v2", "Mark transfer to Pedidos/España", ""):
+        flow = json.dumps({"Actions": [{"Identifier": "Disconnect"}, {"Identifier": refused}]})
+
+        with pytest.raises(ValueError, match="Connect refuses a contact flow with these block names"):
+            check_block_names(flow)
+
+        # The blocks a template comes with keep their names: they are the template's to choose.
+        assert check_block_names(flow, of_the_template=[refused]) == flow
+
+
+def test_the_blocks_of_a_flow_template_of_ones_own_keep_their_names(app):
+    stack, pattern = _remembering(app)
+    template = AGENTIC_VOICE_FLOW_PATH.read_text().replace('"Disconnect 2"', '"Disconnect (2)"')
+    _experience(stack, pattern, "Orders", flow_template=template)
+    flow = _flow(Template.from_stack(stack), "Orders")
+
+    assert _action_by_id(flow, "Remember the Complete call")["Transitions"]["NextAction"] == "Disconnect (2)"
+
+
+def test_an_experience_whose_name_makes_a_block_connect_refuses_is_said_at_synth(app):
+    stack, pattern = _pattern(app)
+    orders = _experience(stack, pattern, "Orders", name="Orders (new)")
+
+    with pytest.raises(ValueError, match=r"Transfer to Orders \(new\).*rename the experience"):
+        _experience(stack, pattern, "Desk", transfers=[Transfer(orders, when="The customer wants to order.")])
+
+
+def test_a_flow_template_without_the_branch_on_the_tool_cannot_remember_calls():
+    with pytest.raises(ValueError, match="needs one block that branches"):
+        add_call_memory(json.dumps({"Actions": []}), "arn", "name", "Orders", "LastContact", ends=("Complete",), escalates="Escalate")
+
+    only_transfers = {"Actions": [{
+        "Identifier": "Check", "Type": "Compare", "Parameters": {"ComparisonValue": "$.Lex.SessionAttributes.Tool"},
+        "Transitions": {"NextAction": "End", "Conditions": [{"NextAction": "Go", "Condition": {"Operator": "Equals", "Operands": ["TransferToOrders"]}}]},
+    }]}
+
+    with pytest.raises(ValueError, match="needs a branch for one of Complete, Escalate"):
+        add_call_memory(json.dumps(only_transfers), "arn", "name", "Orders", "LastContact", ends=("Complete", "Escalate"), escalates="Escalate")
+
+
 def test_a_prompt_says_what_a_variable_without_a_value_reads():
     prompt = voice_agent_prompt(
         role="You take orders.", instructions=["Take the order."],
@@ -2383,7 +2579,8 @@ def test_sample_agents_that_callers_are_handed_to_say_who_they_are(sample):
 
 def test_sample_flows_give_their_agents_the_account_and_the_name_of_the_caller(sample):
     """Every flow of the sample looks the caller up by their number, and its
-    agent is given the account number and the first name on the profile."""
+    agent is given the account number and the first name on the profile, and
+    what the profile keeps of the customer's last call."""
     _, templates = sample
 
     for stack, experience in [
@@ -2392,13 +2589,15 @@ def test_sample_flows_give_their_agents_the_account_and_the_name_of_the_caller(s
     ]:
         flow = _flow(templates[stack], experience)
 
-        assert _action(flow, "GetCustomerProfile")["Parameters"]["ProfileResponseData"] == ["AccountNumber", "FirstName"], stack
+        assert _action(flow, "GetCustomerProfile")["Parameters"]["ProfileResponseData"] == [
+            "AccountNumber", "Attributes.LastContact", "FirstName"], stack
         assert _action_by_id(flow, "Update session data")["Parameters"]["LambdaInvocationAttributes"] == {
             "language_name": "$.DataTables.LangConfig.language_name",
             "customer_address": "$.CustomerEndpoint.Address",
             "account_number": "$.Customer.AccountNumber",
             "customer_name": "$.Customer.FirstName",
-            "_variables": "language_name,customer_address,account_number,customer_name",
+            "last_call": "$.Customer.Attributes.LastContact",
+            "_variables": "language_name,customer_address,account_number,customer_name,last_call",
         }, stack
 
     # The agents that use them are told about them, and what "(none)" means.
@@ -2407,7 +2606,54 @@ def test_sample_flows_give_their_agents_the_account_and_the_name_of_the_caller(s
         text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
 
         assert "- account_number: {{$.Custom.account_number}}" in text and "- customer_name: {{$.Custom.customer_name}}" in text, stack
+        assert "- last_call: {{$.Custom.last_call}}" in text, stack
         assert "A variable that reads (none) has no value in this conversation." in text, stack
+
+
+def test_the_sample_remembers_each_customers_last_call(sample):
+    """Every flow writes down how its calls end, under its own name, with the
+    one function of the shared stack; the agents that act on the last call
+    are told what to do with it."""
+    _, templates = sample
+    _function(templates["AgenticConnectStack"], "ConnectPatternFuncRememberCall")
+
+    for stack, experience in [
+        ("CustomerSupportStack", "CustomerSupport"), ("TechnicianVisitStack", "TechnicianVisit"),
+        ("ChargerDoctorStack", "ChargerDoctor"), ("FrontDoorStack", "FrontDoor"), ("SignUpStack", "SignUp"),
+    ]:
+        flow = _flow(templates[stack], experience)
+
+        for tool in ("Complete", "Escalate"):
+            written = _action_by_id(flow, f"Remember the {tool} call")["Parameters"]["LambdaInvocationAttributes"]
+
+            assert (written["experience"], written["ended_with"], written["attribute"]) == (experience, tool, "LastContact"), stack
+
+    def instructions(stack):
+        _, prompt = _only(templates[stack], "AWS::Wisdom::AIPrompt")
+        text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+
+        return text[text.index("<instructions>"):text.index("</instructions>")]
+
+    # A restart that did not last is not tried again.
+    doctor = instructions("ChargerDoctorStack")
+
+    assert "<last_call>, when it has a value, is the customer's last call" in doctor
+    assert "Do NOT restart it again" in doctor and 'use the "Escalate" tool to transfer them to a person' in doctor
+    # It is what the charger reports now that the last call is held against, not what the customer says:
+    # a simulated customer who said "the same error as yesterday" was passed to a person unchecked.
+    assert "Call it before anything else you do or decide about a charger, also when the customer says that a problem is back" in doctor
+    assert "Read it once GET_CHARGER_STATUS has answered, and hold it against what the charger reports now" in doctor
+    # The customer hears why, in the reply that passes them on, and so does whoever takes the call.
+    assert "In one and the same reply, tell the customer that the error has come back after the restart of their last call" in doctor
+    assert "In the reason you give that tool, name the charger, the error, and that it came back after a restart" in doctor
+    # What it writes down as a call ends is what the next call is told.
+    assert "In the reason you give the tool, name the charger, the error and what you did" in doctor
+    # Its rules are numbered without a gap.
+    assert [int(number) for number in re.findall(r"^  (\d+)\. ", doctor, re.MULTILINE)] == list(range(1, 14))
+
+    door = instructions("FrontDoorStack")
+
+    assert "<last_call>, when it has a value, is the customer's last call" in door and "Do NOT read <last_call> to the customer" in door
 
 
 def _function(template: Template, logical_id_starts: str) -> tuple:

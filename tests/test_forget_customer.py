@@ -89,7 +89,7 @@ class Deployment:
 
         return {"Items": [dict(profile) for profile in profiles if profile.get("PhoneNumber") in Values]}
 
-    def _update(self, ProfileId, DomainName, **fields):
+    def _update(self, ProfileId, DomainName, Attributes=None, **fields):
         self._as_it_was = [dict(profile) for profile in self.profiles]
         profile = next(profile for profile in self.profiles if profile["ProfileId"] == ProfileId)
 
@@ -100,6 +100,13 @@ class Deployment:
                 profile.pop(field, None)
             else:
                 profile[field] = value
+
+        # The attributes that are named change, the others stay.
+        attributes = {**(profile.get("Attributes") or {}), **(Attributes or {})}
+        profile["Attributes"] = {name: value for name, value in attributes.items() if value != ""}
+
+        if not profile["Attributes"]:
+            del profile["Attributes"]
 
         return {"ProfileId": ProfileId}
 
@@ -203,6 +210,36 @@ def test_a_customer_is_forgotten(script, capsys):
     assert f"{ANA['ProfileId']}: Ana García, account 40123456" in said
     assert f"chargers in {TABLE}: EVC-3456-1 (Garage), EVC-3456-2 (Driveway) → removed" in said
     assert f"{NUMBER} has no account now" in said and "!!" not in said
+
+
+def test_what_is_remembered_of_the_customers_last_call_goes_too(script, capsys):
+    """A customer who is forgotten has not called: the agents of their next
+    call must not be told of a call of the customer they were."""
+    last = "2026-12-18 ChargerDoctor: The Driveway charger was restarted."
+    remembered = dict(ANA, Attributes={"LastContact": last, "Plan": "home"})
+    deployment = Deployment([remembered], _chargers("40123456"))
+
+    _forget(script, deployment)
+
+    # What else the profile has stays.
+    assert deployment.profiles == [{"ProfileId": ANA["ProfileId"], "PhoneNumber": NUMBER, "Attributes": {"Plan": "home"}}]
+    assert deployment.made("update_profile") == [{
+        "DomainName": DOMAIN, "ProfileId": ANA["ProfileId"], "AccountNumber": "", "FirstName": "", "LastName": "",
+        "Attributes": {"LastContact": ""},
+    }]
+
+    said = capsys.readouterr().out
+
+    assert f"account 40123456; last call: {last}" in said and "→ account number, name and last call removed from the profile" in said
+
+
+def test_a_customer_without_a_last_call_is_forgotten_as_before(script, capsys):
+    deployment = Deployment([dict(ANA, Attributes={"Plan": "home"})])
+
+    _forget(script, deployment)
+
+    assert "Attributes" not in deployment.made("update_profile")[0]
+    assert "→ account number and name removed from the profile" in capsys.readouterr().out
 
 
 def test_the_chargers_go_before_the_account_number(script):

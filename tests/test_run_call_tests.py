@@ -8,12 +8,14 @@ call are shaped like the ones an instance gave back (December 2026).
 
 import datetime
 import json
+import textwrap
 import types
 
 import pytest
 from botocore.exceptions import ClientError
 
 from conftest import REPO_ROOT, load_handler
+from connect_pattern.prompts import voice_agent_prompt
 from test_diagnose_call import ASSISTANT_ARN, ASSISTANT_ID, INSTANCE_ID, NOW, SESSION_ID, StandInClient, StandInSession, _connect_answers
 
 CONTACT = "c0c0c0c0-0000-0000-0000-000000000001"
@@ -69,6 +71,26 @@ def _spans(*turns):
         ]
 
     return spans
+
+
+def _told(spans, agent, **variables):
+    """The spans of a call whose ``agent`` ran with these session variables.
+    A trace keeps the prompt of every reply as the model got it: the one
+    ``voice_agent_prompt`` writes, with each variable filled in."""
+    prompt = voice_agent_prompt(role="You take orders.", instructions=["Take the order."], session_variables=list(variables))
+    system = textwrap.dedent(prompt.split("system: |\n", 1)[1].split("\nmessages:", 1)[0])
+
+    for name, value in variables.items():
+        system = system.replace("{{$.Custom." + name + "}}", value)
+
+    assert "{{$.Custom." not in system
+
+    return [
+        {**span, "attributes": {**span["attributes"], "systemInstructions": [{"text": {"value": system}}]}}
+        if span["spanName"] == "inference" and span["attributes"]["aiAgentName"].startswith(agent) and "systemInstructions" not in span["attributes"]
+        else span
+        for span in spans
+    ]
 
 
 # A call as it should go: the desk passes the caller on, the orders agent
@@ -325,6 +347,8 @@ def test_a_test_file_with_the_least_in_it(script):
     ({"customer": {"accent": "strong"}}, "'customer.accent' is not something a customer has"),
     ({"expect": {"usess": []}}, "'expect.usess' is not a check"),
     ({"expect": {"ended_by": "nobody"}}, "'expect.ended_by' is \"agent\" or \"caller\""),
+    ({"expect": {"given": ["last_call"]}}, "'expect.given' names experiences, and for each the session variables"),
+    ({"expect": {"given": {"Orders": "last_call"}}}, "'expect.given' names experiences, and for each the session variables"),
 ])
 def test_a_test_file_that_is_wrong_is_said_before_anything_is_called(script, tmp_path, change, problem):
     assert any(problem in found for found in script.problems_of({**TEST, **change}))
@@ -354,7 +378,9 @@ def test_the_tests_can_be_listed_without_calling_anyone(script, tmp_path, capsys
 def test_the_call_tests_of_the_sample_can_be_run(script):
     tests = script.load_tests(REPO_ROOT / "assets" / "call_tests")
 
-    assert {test["id"] for test in tests} >= {"charger_error", "how_to_question", "sign_up", "no_caller_number", "safety_escalation"}
+    passed_on = {"safety_escalation", "error_comes_back"}
+
+    assert {test["id"] for test in tests} >= {"charger_error", "how_to_question", "sign_up", "no_caller_number"} | passed_on
 
     for test in tests:
         wanted = script.test_case_of(test, FLOWS["Desk"])
@@ -362,7 +388,7 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
         assert len(wanted["Name"]) <= 127 and len(wanted["SyntheticCustomerConfiguration"]["Persona"]["Name"]) <= 64
         # Every test of the sample checks how the call ends: with a word, and
         # either by the agent or in the queue for a person.
-        ends_with = "Escalate" if test["id"] == "safety_escalation" else "Complete"
+        ends_with = "Escalate" if test["id"] in passed_on else "Complete"
 
         assert ends_with in test["expect"]["speaks_before"] and ends_with in test["expect"]["uses"], test["id"]
         assert test["expect"]["queued"] is (ends_with == "Escalate"), test["id"]
@@ -371,6 +397,27 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
         assert "expected_outcome" not in test and test["expect"].get("outcome", True) is (ends_with == "Complete"), test["id"]
         # A number that is nobody's.
         assert test.get("caller", "+346000000").startswith(("+346000000", "+1206555")), test["id"]
+
+    # No two tests call from the same number: they run at the same time, each with a customer of its own.
+    callers = [test["caller"] for test in tests if test.get("caller")]
+
+    assert len(callers) == len(set(callers))
+    # The call that ends well must have been written down, and the one that comes back is told of the last one.
+    by_id = {test["id"]: test for test in tests}
+
+    assert any("last_call.py {caller} --says ChargerDoctor" in command for command in by_id["charger_error"]["after"])
+    assert any("last_call.py {caller} --days-ago 1 --set" in command for command in by_id["error_comes_back"]["before"])
+    # Whether the last call reached the agents is read from the call itself, not guessed from what they did:
+    # both agents of the call that comes back were given it, and a customer's first call has none.
+    assert by_id["error_comes_back"]["expect"]["given"] == {"FrontDoor": {"last_call": "ChargerDoctor"}, "ChargerDoctor": {"last_call": "E008"}}
+    assert by_id["charger_error"]["expect"]["given"] == {"ChargerDoctor": {"last_call": "(none)"}}
+    # The customer of the call that comes back does not know what was done, so an agent that names the restart read it,
+    # and it checks the charger before it passes the customer on.
+    assert "no sabes qué hicieron" in by_id["error_comes_back"]["goal"] and "reinici" not in by_id["error_comes_back"]["goal"]
+    assert by_id["error_comes_back"]["expect"]["says"] == ["reinici"]
+    assert by_id["error_comes_back"]["expect"]["uses"] == ["TransferToChargerDoctor", "GET_CHARGER_STATUS", "Escalate"]
+    # A call that is passed to a person is written down too, and as that.
+    assert any('last_call.py {caller} --says "ChargerDoctor, passed to a person"' in command for command in by_id["error_comes_back"]["after"])
 
 
 # -- what happened on a call -------------------------------------------------------
@@ -388,12 +435,54 @@ def test_what_the_agents_did_is_read_from_the_trace_of_the_call(script):
 
     assert script.what_happened(spans, names) == {
         "answered_by": ["Desk", "Orders"],
+        # A trace that does not have the prompts of the replies says nothing of what the agents were given.
+        "given": {"Desk": {}, "Orders": {}},
         "said": [{"agent": "Desk", "text": "Le paso con pedidos."}],
         "tools": [
             {"agent": "Desk", "tool": "TransferToOrders", "spoke": True},
             {"agent": "Orders", "tool": "PLACE_ORDER", "spoke": False},
             {"agent": "Orders", "tool": "Complete", "spoke": False},
         ],
+    }
+
+
+LAST_ORDER = "2026-12-18 Orders: A pizza margarita to the third floor. Note: no onions"
+
+
+def test_what_an_agent_was_given_is_read_from_the_prompt_of_its_first_reply(script):
+    spans = _told(GOOD_CALL[:4], "Orders", language_name="Spanish", customer_name="Ana", last_call=LAST_ORDER, account_number="(none)")
+    # What the flow gave the agent when it took the call, not what a later reply had.
+    spans = _told(spans + GOOD_CALL[4:], "Orders", last_call="something else")
+    spans = _told(spans, "Desk", last_call="(none)")
+
+    assert script.what_happened(spans, {})["given"] == {
+        "Desk": {"last_call": "(none)"},
+        "Orders": {"language_name": "Spanish", "customer_name": "Ana", "last_call": LAST_ORDER, "account_number": "(none)"},
+    }
+
+
+def test_a_value_that_takes_several_lines_is_read_whole_and_a_prompt_written_by_hand_gives_nothing(script):
+    span = _told(GOOD_CALL[:2], "Desk", last_call="The oven was replaced.\n- It works: the customer said so", customer_name="Ana")[1]
+
+    assert script.given_to(span) == {"last_call": "The oven was replaced.\n- It works: the customer said so", "customer_name": "Ana"}
+
+    by_hand = {"attributes": {"systemInstructions": [{"text": {"value": "You take orders.\n- language: Spanish"}}]}}
+
+    assert script.given_to(by_hand) == {} and script.given_to({"attributes": {}}) == {} and script.given_to({}) == {}
+
+
+def test_a_check_of_what_an_agent_was_given_says_what_it_saw(script):
+    def seen(spans, expect):
+        happened = script.what_happened(spans, {})
+
+        return {check["check"]: check["seen"] for check in script.checks_of({"expect": {"outcome": False, **expect}}, "PASSED", [], {}, happened)}
+
+    told = _told(GOOD_CALL, "Orders", last_call=LAST_ORDER)
+
+    assert seen(told, {"given": {"orders": {"last_call": "MARGARITA", "customer_name": "Ana"}, "Billing": {"last_call": "x"}}}) == {
+        'orders is given last_call with "MARGARITA"': f"last_call = {LAST_ORDER}",
+        'orders is given customer_name with "Ana"': "orders was given no customer_name",
+        'Billing is given last_call with "x"': "Billing did not answer",
     }
 
 
@@ -438,6 +527,22 @@ SILENT_END = _spans(
     ({"speaks_before": ["PLACE_ORDER"]}, {}, {"spans": GOOD_CALL[:2]}),
     ({"says": ["ana"]}, {}, {"spans": GOOD_CALL[2:]}),
     ({"never_says": ["refund"]}, {}, {"spans": _spans(("OrdersAgent-0a1b2c3d", "I can offer a Refund."))}),
+    # What the flow gave an agent: the words are in the value, whatever their case.
+    ({"given": {"Orders": {"last_call": "margarita"}}}, {"spans": _told(GOOD_CALL, "Orders", last_call=LAST_ORDER)},
+     {"spans": _told(GOOD_CALL, "Orders", last_call="(none)")}),
+    ({"given": {"orders": {"last_call": "PIZZA Margarita"}}}, {"spans": _told(GOOD_CALL, "Orders", last_call=LAST_ORDER)},
+     {"spans": _told(GOOD_CALL, "Orders", last_call="(none)")}),
+    # It is the agent named that must have been given it, and a trace without prompts shows nothing.
+    ({"given": {"Orders": {"last_call": "margarita"}}}, {"spans": _told(GOOD_CALL, "Orders", last_call=LAST_ORDER)},
+     {"spans": _told(GOOD_CALL, "Desk", last_call=LAST_ORDER)}),
+    ({"given": {"Orders": {"last_call": "margarita"}}}, {"spans": _told(GOOD_CALL, "Orders", last_call=LAST_ORDER)}, {}),
+    # An agent that did not answer was given nothing.
+    ({"given": {"Orders": {"last_call": "(none)"}}}, {"spans": _told(GOOD_CALL, "Orders", last_call="(none)")},
+     {"spans": _told(GOOD_CALL[:2], "Desk", last_call="(none)")}),
+    # Every variable named must be there.
+    ({"given": {"Orders": {"last_call": "margarita", "customer_name": "Ana"}}},
+     {"spans": _told(GOOD_CALL, "Orders", last_call=LAST_ORDER, customer_name="Ana García")},
+     {"spans": _told(GOOD_CALL, "Orders", last_call=LAST_ORDER, customer_name="(none)")}),
     ({"ended_by": "agent"}, {}, {"ended_with": "CUSTOMER_DISCONNECT"}),
     ({"ended_by": "caller"}, {"ended_with": "CUSTOMER_DISCONNECT"}, {}),
     # Connect's own verdict, checked unless a test says not to.

@@ -27,7 +27,7 @@ from constructs import Construct
 
 from .assistant import create_assistant
 from .contact_flows import create_queue_hold_flow
-from .functions import create_country_code_extractor, create_session_data_updater
+from .functions import create_call_memory_function, create_country_code_extractor, create_session_data_updater
 from .instance import (
     claim_phone_number,
     create_admin_user,
@@ -66,6 +66,17 @@ class ConnectPattern(Construct):
             self, self.instance,
             fallback_country_code=props.country_code_detection_fallback,
         )
+
+        # Remembering calls: what to keep them in, and the function that the
+        # flows of the experiences invoke when a call ends. None when the
+        # pattern does not remember calls.
+        self.call_memory = props.call_memory
+        self.call_memory_func = None
+
+        if self.call_memory:
+            self.call_memory_func = create_call_memory_function(self, self.instance, self.customer_profiles_domain_name)
+            self.call_memory_func.node.add_dependency(self.customer_profiles_domain)
+            self.grant_customer_profiles(self.call_memory_func, "profile:SearchProfiles", "profile:UpdateProfile")
 
         self.assistant, self.assistant_association = create_assistant(self, self.instance)
 

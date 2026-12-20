@@ -63,8 +63,11 @@ from .contact_flows import (
     DEFAULT_SESSION_DATA,
     SESSION_VARIABLES_PARAMETER,
     TRANSFERRED_ATTRIBUTE,
+    add_call_memory,
     add_known_callers,
     add_transfers,
+    block_names,
+    check_block_names,
     content_fingerprint,
     profile_fields,
     render_flow_template,
@@ -582,6 +585,7 @@ class Experience(Construct):
             template = AGENTIC_VOICE_FLOW_PATH.read_text()
 
         content = render_flow_template(template, values)
+        of_the_template = block_names(content)
 
         if self.transfers:
             content = add_transfers(content, [
@@ -600,6 +604,19 @@ class Experience(Construct):
                 self.known_callers.experience.contact_flow.attr_contact_flow_arn,
                 self.known_callers.field,
             )
+
+        if pattern.call_memory:
+            content = add_call_memory(
+                content,
+                pattern.call_memory_func.function_arn,
+                pattern.call_memory_func.function_name,
+                self.name,
+                pattern.call_memory.attribute,
+                ends=(COMPLETE_TOOL, ESCALATE_TOOL),
+                escalates=ESCALATE_TOOL,
+            )
+
+        check_block_names(content, of_the_template)
 
         return connect.CfnContactFlow(
             self, "ContactFlow",

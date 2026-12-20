@@ -9,7 +9,8 @@ In the sample, signing up puts an account number and the caller's name on the
 customer profile of the number they call from, and gives the account two
 chargers (``assets/sign_up/tool``). This script takes that back. It removes
 the account's chargers from the chargers table, and then the account number
-and the name from the profile. The next call from the number is the call of
+and the name from the profile, with what the deployment remembers of the
+customer's last call. The next call from the number is the call of
 someone who has not signed up: the sign-up agent answers it and asks for a
 name.
 
@@ -54,6 +55,10 @@ PHONE_NUMBER = re.compile(r"^\+[1-9]\d{6,14}$")
 # is told the name on the profile, and would not ask for one it already has.
 SIGNED_UP_WITH = ("AccountNumber", "FirstName", "LastName")
 
+# The profile attribute the sample keeps a customer's last call in
+# (``ConnectPatternProps.CallMemory``): a customer who is forgotten has not called.
+LAST_CALL_ATTRIBUTE = "LastContact"
+
 # Customer Profiles can take a moment to show a change in a search.
 CHECK_ATTEMPTS = 5
 SECONDS_BETWEEN_ATTEMPTS = 2
@@ -68,7 +73,9 @@ def described(profile):
     name = " ".join(profile[field] for field in ("FirstName", "LastName") if profile.get(field))
     account = f"account {profile['AccountNumber']}" if profile.get("AccountNumber") else "no account"
 
-    return f"{profile['ProfileId']}: {name or 'no name'}, {account}"
+    last_call = (profile.get("Attributes") or {}).get(LAST_CALL_ATTRIBUTE)
+
+    return f"{profile['ProfileId']}: {name or 'no name'}, {account}" + (f"; last call: {last_call}" if last_call else "")
 
 
 def chargers_table(cloudformation, stack):
@@ -164,10 +171,12 @@ def forget(arguments, session=None):
             changed = True
         elif account:
             # An empty string removes the value a profile has.
+            remembered = (profile.get("Attributes") or {}).get(LAST_CALL_ATTRIBUTE)
             profiles.update_profile(
                 DomainName=domain, ProfileId=profile["ProfileId"], **{field: "" for field in SIGNED_UP_WITH},
+                **({"Attributes": {LAST_CALL_ATTRIBUTE: ""}} if remembered else {}),
             )
-            report.line("   → account number and name removed from the profile")
+            report.line(f"   → account number{', name and last call' if remembered else ' and name'} removed from the profile")
             changed = True
         else:
             report.line("   nothing to forget: this is a caller who has not signed up")

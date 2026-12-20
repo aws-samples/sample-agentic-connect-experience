@@ -5,6 +5,7 @@ from pathlib import Path
 
 from aws_cdk import aws_lambda as _lambda
 
+from connect_pattern import ConnectPatternProps
 from connect_pattern.contact_flows import DEFAULT_SESSION_DATA
 
 # One folder of content per experience: prompt, language rows, tools, documents.
@@ -23,15 +24,21 @@ TIME_ZONE = "Europe/Madrid"
 LAMBDA_RUNTIME = _lambda.Runtime.PYTHON_3_14
 LAMBDA_ARCHITECTURE = _lambda.Architecture.ARM_64
 
+# The sample remembers each customer's last call: when it was, which
+# experience took it, and what the agent wrote down as it ended. The shared
+# stack switches it on, and the flows give it to the agents as "last_call".
+CALL_MEMORY = ConnectPatternProps.CallMemory()
+
 # What the flows of the sample give their agents as {{$.Custom.<name>}}
 # variables: what every flow of the pattern gives (the caller's language and
-# number), and two fields of the customer profile the flow finds for the
-# caller's number. A caller who has not signed up has neither: the variables
-# then read "(none)".
+# number), two fields of the customer profile the flow finds for the
+# caller's number, and the customer's last call. A caller who has not signed
+# up has none of the three: the variables then read "(none)".
 SESSION_DATA = {
     **DEFAULT_SESSION_DATA,
     "account_number": "$.Customer.AccountNumber",
     "customer_name": "$.Customer.FirstName",
+    "last_call": CALL_MEMORY.reference,
 }
 SESSION_VARIABLES = tuple(SESSION_DATA)
 

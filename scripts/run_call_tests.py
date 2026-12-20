@@ -51,6 +51,8 @@ call was about is checked by the script itself, which reads the call as
 - ``speaks_before``  tools that were never used without a word in the same reply
 - ``says``           words an agent said (as it wrote them, not as they were heard)
 - ``never_says``     words no agent said
+- ``given``          what an agent was told about the caller: {"ChargerDoctor": {"last_call": "E008"}}
+                     holds when the session variable ``last_call`` of that agent had "E008" in it
 - ``ended_by``       "agent" (the flow ended the call) or "caller"
 - ``queued``         true: the call was put in a queue for a person; false: it was not
 
@@ -116,7 +118,7 @@ DEFAULT_OUTCOME = (
 )
 CUSTOMER = {"language": "en-US", "voice": "Joanna", "engine": "NEURAL", "style": "CONCISE", "mood": "NEUTRAL",
             "cooperation": "COOPERATIVE", "background": None}
-EXPECT = {"outcome", "answered_by", "uses", "never_uses", "speaks_before", "says", "never_says", "ended_by", "queued"}
+EXPECT = {"outcome", "answered_by", "uses", "never_uses", "speaks_before", "says", "never_says", "given", "ended_by", "queued"}
 ENDED_BY = {"agent": "CONTACT_FLOW_DISCONNECT", "caller": "CUSTOMER_DISCONNECT"}
 MAX_TURNS = 12
 
@@ -151,6 +153,12 @@ def problems_of(test):
 
     if expect.get("ended_by") not in (None, *ENDED_BY):
         problems.append("'expect.ended_by' is \"agent\" or \"caller\"")
+
+    given = expect.get("given", {})
+
+    if not isinstance(given, dict) or not all(isinstance(variables, dict) for variables in given.values()):
+        problems.append("'expect.given' names experiences, and for each the session variables and what they have in them: "
+                        "{\"Orders\": {\"last_call\": \"pizza\"}}")
 
     return problems
 
@@ -372,11 +380,28 @@ def experience_of(agent_name):
     return named["experience"] if named else agent_name
 
 
+# The session variables of a prompt written by voice_agent_prompt, as a trace
+# keeps them: the prompt the model ran with, every variable filled in.
+_GIVEN = re.compile(r"<custom_variables>\n(.*?)\n</custom_variables>", re.DOTALL)
+_VARIABLE = re.compile(
+    r"^- ([A-Za-z_][A-Za-z0-9_]*): (.*?)(?=\n- [A-Za-z_][A-Za-z0-9_]*: |\nA variable that reads |\Z)", re.MULTILINE | re.DOTALL,
+)
+
+
+def given_to(span):
+    """What the flow told an agent about the call: its session variables, as
+    the prompt of one of its replies had them."""
+    prompt = "\n".join((part.get("text") or {}).get("value", "") for part in span.get("attributes", {}).get("systemInstructions") or [])
+    variables = _GIVEN.search(prompt)
+
+    return {name: value.strip() for name, value in _VARIABLE.findall(variables[1])} if variables else {}
+
+
 def what_happened(spans, names):
-    """What the agents did on a call, from its trace: who answered, what was
-    said, and which tools were used, each with whether the agent spoke in the
-    reply it used the tool in."""
-    said, tools = [], []
+    """What the agents did on a call, from its trace: who answered, what each
+    was given by its flow, what was said, and which tools were used, each
+    with whether the agent spoke in the reply it used the tool in."""
+    said, tools, given = [], [], {}
 
     for span in spans:
         if span.get("spanName") != "inference":
@@ -385,6 +410,8 @@ def what_happened(spans, names):
         attributes = span.get("attributes", {})
         agent = experience_of(attributes.get("aiAgentName"))
         spoke = False
+        # As the agent's first reply had them: what it started from.
+        given.setdefault(agent, given_to(span))
 
         for message in attributes.get("outputMessages") or []:
             for value in message.get("values", []):
@@ -397,7 +424,10 @@ def what_happened(spans, names):
                     name = value["toolUse"].get("name", "?")
                     tools.append({"agent": agent, "tool": names.get(name, name), "spoke": spoke})
 
-    return {"answered_by": [experience_of(name) for name in terminal.who_answered(spans)], "said": said, "tools": tools}
+    return {
+        "answered_by": [experience_of(name) for name in terminal.who_answered(spans)],
+        "given": given, "said": said, "tools": tools,
+    }
 
 
 def read_call(connect, qconnect, instance_id, records, names_by_assistant):
@@ -405,13 +435,13 @@ def read_call(connect, qconnect, instance_id, records, names_by_assistant):
     contact_id = contact_of(records)
 
     if not contact_id:
-        return None, {"answered_by": [], "said": [], "tools": []}
+        return None, {"answered_by": [], "given": {}, "said": [], "tools": []}
 
     contact = connect.describe_contact(InstanceId=instance_id, ContactId=contact_id)["Contact"]
     session_arn = (contact.get("WisdomInfo") or {}).get("SessionArn")
 
     if not session_arn:
-        return contact, {"answered_by": [], "said": [], "tools": []}
+        return contact, {"answered_by": [], "given": {}, "said": [], "tools": []}
 
     assistant_id, session_id = session_arn.split("/")[-2:]
 
@@ -489,6 +519,18 @@ def checks_of(test, status, records, contact, happened):
 
     for words in expect.get("never_says", []):
         checks.append((f"never says \"{words}\"", words.lower() not in said, "an agent said it" if words.lower() in said else "no agent said it"))
+
+    for agent, variables in (expect.get("given") or {}).items():
+        theirs = next((values for name, values in (happened.get("given") or {}).items() if _same(name, agent)), None)
+
+        for variable, words in variables.items():
+            value = (theirs or {}).get(variable)
+            checks.append((
+                f"{agent} is given {variable} with \"{words}\"",
+                value is not None and str(words).lower() in value.lower(),
+                f"{variable} = {value}" if value is not None
+                else f"{agent} was given no {variable}" if theirs is not None else f"{agent} did not answer",
+            ))
 
     if "ended_by" in expect:
         reason = (contact or {}).get("DisconnectReason")

@@ -25,7 +25,7 @@ from connect_pattern import (
     VoiceProfile,
 )
 
-from .common import ASSETS_PATH, TIME_ZONE
+from .common import ASSETS_PATH, CALL_MEMORY, TIME_ZONE
 
 INSTANCE_ALIAS = "agentic-connect-experience"
 
@@ -65,6 +65,9 @@ class SharedStack(Stack):
                     name="AgenticConnectBot",
                     locales=["en_US", "es_ES"],
                 ),
+                # How a call ended is kept on the customer's profile, for the
+                # agents of their next call.
+                call_memory=CALL_MEMORY,
             ),
         )
 

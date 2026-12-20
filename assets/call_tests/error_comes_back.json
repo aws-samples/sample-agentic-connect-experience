@@ -1,0 +1,51 @@
+{
+  "name": "An error that comes back after a restart is passed to a person",
+  "starts_at": "SignUp",
+  "caller": "+34600000004",
+  "before": [
+    "python scripts/forget_customer.py {caller} --delete-profile --region {region} --instance {instance}",
+    "python scripts/sign_up_customer.py {caller} --first-name Carmen --last-name Ortega --region {region} --instance {instance}",
+    "python scripts/last_call.py {caller} --days-ago 1 --set \"ChargerDoctor: El cargador Driveway mostraba el error E008. Se reinició a distancia y quedó listo.\" --region {region} --instance {instance}"
+  ],
+  "after": [
+    "python scripts/last_call.py {caller} --says \"ChargerDoctor, passed to a person\" --region {region} --instance {instance}"
+  ],
+  "customer": {
+    "language": "es-ES",
+    "voice": "Lucia"
+  },
+  "goal": "Eres Carmen Ortega, clienta. Ayer llamaste porque el cargador de la entrada mostraba un error y te lo arreglaron por teléfono: no sabes qué hicieron. Hoy vuelve a mostrar el mismo error y no carga. Quieres una solución de verdad. Haces lo que el agente te diga.",
+  "opens_with": "Hola, el cargador de la entrada vuelve a mostrar el mismo error que ayer.",
+  "expect": {
+    "outcome": false,
+    "answered_by": [
+      "FrontDoor",
+      "ChargerDoctor"
+    ],
+    "uses": [
+      "TransferToChargerDoctor",
+      "GET_CHARGER_STATUS",
+      "Escalate"
+    ],
+    "never_uses": [
+      "REBOOT_CHARGER",
+      "Complete"
+    ],
+    "speaks_before": [
+      "TransferToChargerDoctor",
+      "Escalate"
+    ],
+    "given": {
+      "FrontDoor": {
+        "last_call": "ChargerDoctor"
+      },
+      "ChargerDoctor": {
+        "last_call": "E008"
+      }
+    },
+    "says": [
+      "reinici"
+    ],
+    "queued": true
+  }
+}

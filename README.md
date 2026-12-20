@@ -23,6 +23,7 @@ The intent is that consumers describe what they want in a few lines and get a wo
   - [Automatic country-code extraction with fallback](#automatic-country-code-extraction-with-fallback)
   - [AI agents with knowledge base and MCP tools](#ai-agents-with-knowledge-base-and-mcp-tools)
   - [Knowing who is calling: customer profiles](#knowing-who-is-calling-customer-profiles)
+  - [Remembering a customer's last call](#remembering-a-customers-last-call)
   - [Passing callers to other experiences](#passing-callers-to-other-experiences)
   - [One stack per experience](#one-stack-per-experience)
 - [Repository layout](#repository-layout)
@@ -33,6 +34,7 @@ The intent is that consumers describe what they want in a few lines and get a wo
 - [Deploy](#deploy)
 - [Upgrading from the single-stack version](#upgrading-from-the-single-stack-version)
 - [Troubleshooting](#troubleshooting)
+- [Call tests](#call-tests)
 - [Tests](#tests)
 - [Cleanup](#cleanup)
 - [License](#license)
@@ -272,6 +274,38 @@ Its flow then looks the caller up first of all. A caller whose profile has a num
 
 The caller's number shows who is probably calling. It does not prove it: a number can be spoofed. Before an agent does something that matters, verify the caller.
 
+### Remembering a customer's last call
+
+An agent that knows nothing of a customer's last call restarts the charger it restarted yesterday. The pattern can keep the last call of each customer:
+
+```python
+memory = ConnectPatternProps.CallMemory()
+
+pattern = ConnectPattern(self, "ConnectPattern", ConnectPatternProps(..., call_memory=memory))
+
+Experience(
+    self, "Orders",
+    pattern=pattern,
+    session_data={**DEFAULT_SESSION_DATA, "last_call": memory.reference},
+    ...
+)
+```
+
+**Writing.** An agent gives a call back for good with one of two tools: the one that ends it, or the one that passes the caller to a person. Both take a reason, in which the agent says what the call was about and what was done. The flow of every experience of that pattern then invokes one function, which writes the reason, with the date and the name of the experience, in an attribute of the caller's customer profile:
+
+```
+2026-12-19 ChargerDoctor: The Driveway charger showed error E008. It was restarted remotely and is ready.
+2026-12-19 CustomerSupport, passed to a person: The light blinks red, which is a safety fault.
+```
+
+**Reading.** The flow of the next call reads the attribute with the profile. Name it in `session_data` (`memory.reference` is where the flow finds it) and the agent has it as a session variable; what it does with it is for its instructions to say. A customer who has not called before has `(none)`.
+
+It is one call, in at most 255 characters, which is what a profile attribute holds. A caller without exactly one customer profile is not remembered. And the call ends the same whether it could be written down or not.
+
+`python scripts/last_call.py +34600000000` shows what is kept for a number.
+
+Two of the sample's [call tests](#call-tests) cover it. `charger_error` ends with a restart, and checks afterwards that the call was written on the customer's profile. `error_comes_back` is the next day's call: its customer has that entry, both agents must have been given it, and the charger doctor must check the charger, say that the error is back after the restart, and pass the customer to a person without restarting again. That call, too, must be on the profile afterwards, as one that was passed to a person.
+
 ### Passing callers to other experiences
 
 An experience can pass its callers on to other experiences: its agent finds out what the caller needs, and the experience that deals with it takes over. There are two ways, and an experience can use both.
@@ -418,6 +452,7 @@ Putting every experience in the same stack as the pattern works just as well for
 │       ├── flows/queue_hold.json       What an escalated caller hears while waiting for a person
 │       ├── func_extract_country_code/
 │       ├── func_update_session_data/
+│       ├── func_remember_call/         Writes how a call ended on the caller's profile
 │       ├── func_start_outbound_call/
 │       ├── func_find_profile/          Finds by name what an instance is created with (profiles, prompts)
 │       ├── func_bind_agent_profile/    Associates a security profile with an agent or a version of it
@@ -443,6 +478,7 @@ Putting every experience in the same stack as the pattern works just as well for
 │   ├── try_agent.py                    Talk to an agent and see which tools it calls, without a phone
 │   ├── run_call_tests.py               Call the deployment with simulated customers and check the calls
 │   ├── sign_up_customer.py             Give a number an account without a call
+│   ├── last_call.py                    What is remembered of a number's last call
 │   └── forget_customer.py              Take a number's account away, to sign it up again
 └── tests/                              Synth tests and Lambda handler tests (pytest)
 ```
@@ -463,7 +499,9 @@ The experiences:
 - **Charger doctor** (`ChargerDoctorStack`). One agent with the knowledge base and two MCP tools. It reads the chargers of the caller's account with their live state (`GET_CHARGER_STATUS`), works out which one the caller means, explains the error code from the knowledge base, restarts that charger only after the caller agrees (`REBOOT_CHARGER`), and checks the result. It tells the caller it is checking before each tool call. Both tools take the account number the flow found, so a caller can only see and restart their own chargers. The chargers are simulated: rows in the shared table.
 - **Sign-up** (`SignUpStack`, inbound). Answers the claimed phone number. Its flow looks the caller up first: a caller whose customer profile has an account number is handed to the front door before a word is said (`known_callers`). Anyone else is told that their number is not registered and asked for their name. The agent calls `REGISTER_CUSTOMER`, a Lambda function that puts a new account number and the name on the customer profile of the number (the profile Connect made when the number first called, or a new one) and gives the account two chargers, one of them stopped by error `E008`, so that a new customer has something to call about. The agent then transfers the caller to the front door. So the first call from a number signs it up, and every later call goes straight to the front door.
 
-All four use the same construct with different content. This is the whole customer support experience:
+The sample remembers each customer's last call (`CALL_MEMORY` in `stacks/common.py`), and every agent written with `voice_agent_prompt` is given it as `last_call`. Two of them act on it. The front door understands a caller who says that a problem is back, and sends them to the team that dealt with it. The charger doctor does not restart a charger it restarted for the same error on the last call: it tells the customer that the error has come back, and passes them to a person.
+
+All five use the same construct with different content. This is the whole customer support experience:
 
 ```python
 Experience(
@@ -523,6 +561,7 @@ Connect only calls the countries an instance is allowed to call, and the list a 
 | `country_code_detection_fallback` | yes | E.164 code used when the caller's country has no language row. An experience can set its own                |
 | `voice_provider` | no (`amazon` default) | `amazon`, `deepgram` or `elevenlabs`                                                                        |
 | `voice` | no | A `VoiceProfile`: provider, speech recognition, turn-taking, API key. Replaces `voice_provider`             |
+| `call_memory` | no | A `CallMemory`: keep each customer's last call on their profile, for the agents of their next call. Off when left out |
 | `phone_number` | no | Country code and phone type to claim                                                                        |
 | `escalation_queue` | no | Time zone plus hours-of-operation config. `hold_prompt` names the audio callers wait with (a prompt of the instance; default `Music_Pop_ThisAndThatIsLife_Inst.wav`, the music the queue flow of a new instance plays) |
 | `admin_user` | no | Username, and optionally a `SecretValue` password. Without one, the stack gets a `NoEcho` parameter, `ConnectAdminPassword`, and asks for the password at deploy time |
@@ -565,7 +604,7 @@ orders = Experience(
 | `prompt` | yes | The agent's orchestration prompt (YAML), written by hand or with `voice_agent_prompt` |
 | `languages` | yes | One row per country code, with the columns the flow reads: language, voices, welcome prompt, error message. `DEFAULT_LANG_DEFINITION` is a single English row to start from |
 | `time_zone` | yes | Time zone of the language table |
-| `name` | no | Name of the experience and of its flow. The agent is `<name>Agent-<suffix>`, the language table `<name>DataTable`. Defaults to the construct ID; unique within the pattern |
+| `name` | no | Name of the experience and of its flow. The agent is `<name>Agent-<suffix>`, the language table `<name>DataTable`. Defaults to the construct ID; unique within the pattern. Use letters, digits, spaces and hyphens: a flow that passes callers to the experience has a block named after it, and Connect refuses a block name with, for example, a parenthesis. The app says so when it is synthesized |
 | `model_id` | no | Model that runs the agent |
 | `tools` | no | Lambda functions the agent can call as MCP tools: `ConnectPatternProps.McpTool(name=…, function=…, schema=<path of the tool's JSON file>)` |
 | `knowledge_base` | no | A `KnowledgeBase` the agent can search |
@@ -647,6 +686,7 @@ Deploying the sample app materializes roughly the following (some via native L1 
 - 1 Wisdom assistant and its integration association with the instance
 - 1 knowledge base with S3 data integration and assistant association, and its S3 bucket (with 24 uploaded documents)
 - 1 DynamoDB table with the chargers of every account
+- 1 Lambda function that writes how a call ended on the caller's customer profile (the sample remembers each customer's last call)
 - With a third-party voice provider: 1 Secrets Manager secret for its API key and 1 KMS key (none with Amazon voices, the sample's default)
 - Operational Lambdas: session-data updater, country-code extractor, gateway-audience updater, Lex-build waiter (on_event + is_complete), profile finder (looks up the built-in Admin security profile for the admin user and the hold audio), outbound caller
 
@@ -807,6 +847,8 @@ It opens a session with the agent the way a contact flow does, sends each senten
 
 A tool call that fails with "Target entity not found" means Connect found no security profile for the agent. The profile has to be on the agent's ARN without a qualifier, which is where the constructs put it; `diagnose_call.py` shows where it is.
 
+A deployment that stops at a contact flow with `InvalidContactFlowException` does not say what is wrong with the flow: CloudFormation does not pass Connect's reasons on. Connect gives them when it is asked directly. Create the same content as a new flow with boto3 (`create_contact_flow`), and the error has them in `error.response["problems"]`, each with the path of the block it is about ("Invalid characters in identifier. Path: Actions[24].Identifier"). Worth doing before a deployment when you change the flow template or write one of your own.
+
 After a hand-off, two other errors point at security profiles. "Could not obtain an authorization token for the AI agent" means the agent that was handed the conversation has no profile on the ARN of the version the hand-off names. "Tool is not allowed" means the profiles of the agent that handed over do not allow that tool. See [Passing callers to other experiences](#passing-callers-to-other-experiences).
 
 ## Call tests
@@ -864,6 +906,7 @@ Even with that outcome, Connect now and then hangs up when the customer has what
 | `never_uses` | These tools were not used |
 | `speaks_before` | These tools were never used without a word in the same reply |
 | `says`, `never_says` | An agent said this, or no agent did, as the agent wrote it |
+| `given` | An agent was told this about the caller. `{"ChargerDoctor": {"last_call": "E008"}}` holds when the session variable `last_call` of that agent had "E008" in it when the agent took the call; a variable without a value reads `(none)`. It is read from the prompt the trace keeps for each reply, for prompts written with `voice_agent_prompt` |
 | `ended_by` | `"agent"`: the flow ended the call; `"caller"`: the customer did |
 | `queued` | `true`: the call was put in a queue for a person; `false`: it was not |
 

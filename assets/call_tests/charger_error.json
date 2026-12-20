@@ -7,6 +7,7 @@
     "python scripts/sign_up_customer.py {caller} --first-name Ana --last-name García --region {region} --instance {instance}"
   ],
   "after": [
+    "python scripts/last_call.py {caller} --says ChargerDoctor --region {region} --instance {instance}",
     "python scripts/forget_customer.py {caller} --dry-run --region {region} --instance {instance}"
   ],
   "customer": {
@@ -36,6 +37,11 @@
     "says": [
       "Ana"
     ],
+    "given": {
+      "ChargerDoctor": {
+        "last_call": "(none)"
+      }
+    },
     "ended_by": "agent",
     "queued": false
   }

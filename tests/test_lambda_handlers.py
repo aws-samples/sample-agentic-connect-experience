@@ -899,3 +899,126 @@ def test_binder_gives_up_when_connect_keeps_saying_not_now(monkeypatch):
         binder.handler(_bind(version="2"), None)
 
     assert [method for method, _ in binder.connect.calls].count("associate_security_profiles") == binder.ATTEMPTS
+
+
+# --- Remember the call ----------------------------------------------------------
+
+PROFILE = "a" * 32
+NUMBER = "+34600000001"
+DOMAIN = "amazon-connect-my-contact-center-domain"
+SUMMARY = "The customer ordered two pizzas for tonight."
+
+
+@pytest.fixture
+def memory(monkeypatch):
+    monkeypatch.setenv("DOMAIN_NAME", DOMAIN)
+    module = load_handler("connect_pattern/assets/func_remember_call/index.py")
+
+    def with_profiles(found=(), error=None):
+        def update(**_):
+            if error:
+                raise error
+
+            return {"ProfileId": PROFILE}
+
+        module.profiles = StandInClient("customer-profiles", {
+            "search_profiles": {"Items": [{"ProfileId": profile_id, "PhoneNumber": NUMBER} for profile_id in found]},
+            "update_profile": update,
+        })
+
+        return module
+
+    module.with_profiles = with_profiles
+
+    return with_profiles()
+
+
+def _call_ended(**parameters):
+    """What the flow passes when a call ends, as it passes it."""
+    return _contact_event(NUMBER, {
+        "summary": SUMMARY, "experience": "Orders", "ended_with": "Complete", "escalated_with": "Escalate",
+        "profile_id": PROFILE, "customer_address": NUMBER, "attribute": "LastContact", **parameters,
+    })
+
+
+def test_a_call_is_written_on_the_profile_the_flow_found(memory):
+    today = memory.datetime.datetime.now(memory.datetime.timezone.utc).date().isoformat()
+
+    assert memory.handler(_call_ended(), None) == {"remembered": "true"}
+    # One call to Customer Profiles: the flow already knows the profile.
+    assert memory.profiles.calls == [("update_profile", {
+        "DomainName": DOMAIN, "ProfileId": PROFILE,
+        "Attributes": {"LastContact": f"{today} Orders: {SUMMARY}"},
+    })]
+
+
+def test_a_call_that_was_passed_to_a_person_says_so(memory):
+    memory.handler(_call_ended(ended_with="Escalate", summary="The customer wants a refund."), None)
+
+    ((_, update),) = memory.profiles.calls
+
+    assert update["Attributes"]["LastContact"].endswith(" Orders, passed to a person: The customer wants a refund.")
+
+
+def test_the_attribute_is_the_one_the_flow_names(memory):
+    memory.handler(_call_ended(attribute="LastCall"), None)
+
+    assert list(memory.profiles.calls[0][1]["Attributes"]) == ["LastCall"]
+
+    memory.profiles.calls.clear()
+    memory.handler(_call_ended(attribute=""), None)
+
+    assert list(memory.profiles.calls[0][1]["Attributes"]) == ["LastContact"]
+
+
+@pytest.mark.parametrize("profile_id", ["", "$.Customer.ProfileId", "not-a-profile-id"])
+def test_without_a_profile_from_the_flow_the_caller_is_looked_up_by_number(memory, profile_id):
+    """A reference the flow could not resolve arrives empty, or as it was written."""
+    module = memory.with_profiles(found=[PROFILE])
+
+    assert module.handler(_call_ended(profile_id=profile_id), None) == {"remembered": "true"}
+    assert [operation for operation, _ in module.profiles.calls] == ["search_profiles", "update_profile"]
+    assert module.profiles.calls[0][1] == {"DomainName": DOMAIN, "KeyName": "_phone", "Values": [NUMBER]}
+    assert module.profiles.calls[1][1]["ProfileId"] == PROFILE
+
+
+@pytest.mark.parametrize("found, address", [([], NUMBER), ([PROFILE, "b" * 32], NUMBER), ([PROFILE], ""), ([PROFILE], "$.CustomerEndpoint.Address")])
+def test_a_caller_without_one_profile_is_not_remembered(memory, found, address):
+    module = memory.with_profiles(found=found)
+
+    answer = module.handler(_call_ended(profile_id="", customer_address=address), None)
+
+    assert answer == {"remembered": "false", "why": "the caller has no customer profile, or more than one"}
+    assert "update_profile" not in [operation for operation, _ in module.profiles.calls]
+
+
+@pytest.mark.parametrize("summary", ["", "  ", None, "$.Lex.SessionAttributes.reason"])
+def test_a_call_whose_agent_gave_no_reason_is_not_written_down(memory, summary):
+    assert memory.handler(_call_ended(summary=summary), None) == {"remembered": "false", "why": "the agent gave no reason"}
+    assert memory.profiles.calls == []
+
+
+def test_an_entry_fits_a_profile_attribute(memory):
+    """255 characters: Customer Profiles refuses more."""
+    memory.handler(_call_ended(summary="The customer   ordered\n" + "pizza " * 80), None)
+
+    kept = memory.profiles.calls[0][1]["Attributes"]["LastContact"]
+
+    assert len(kept) == 255 and kept.endswith("…") and " Orders: The customer ordered pizza pizza" in kept
+
+    short = memory.entry(memory.datetime.date(2026, 12, 19), "Orders", False, "Two pizzas.")
+
+    assert short == "2026-12-19 Orders: Two pizzas."
+
+
+def test_the_call_ends_the_same_when_it_cannot_be_written_down(memory):
+    """The function answers, whatever happens: the flow goes on to hang up."""
+    refused = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not allowed"}}, "UpdateProfile")
+    module = memory.with_profiles(error=refused)
+
+    answer = module.handler(_call_ended(), None)
+
+    assert answer["remembered"] == "false" and "not allowed" in answer["why"]
+    # Every value of the answer is text: the flow takes a map of strings.
+    assert all(isinstance(value, str) for value in answer.values())
+    assert module.handler({}, None) == {"remembered": "false", "why": "the agent gave no reason"}

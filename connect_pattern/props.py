@@ -7,6 +7,7 @@ and its nested classes, so one value describes a whole experience.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -261,6 +262,35 @@ class ConnectPatternProps:
             """Column names, without the ``country_code`` primary column."""
             return sorted(next(iter(self.table_definition.values())))
 
+    @dataclass
+    class CallMemory:
+        """Remember each customer's last call.
+
+        When an agent ends a call, or passes the caller to a person, the flow
+        writes down the reason the agent gave, with the date and the name of
+        the experience, in one attribute of the caller's customer profile.
+        The flow of the next call reads it with the profile: give it to an
+        agent as a session variable (``session_data={"last_call": memory.reference}``)
+        and say in the agent's instructions what to do with it.
+
+        One call is remembered, in at most 255 characters, for callers who
+        have exactly one customer profile.
+        """
+
+        # The profile attribute the last call is kept in.
+        attribute: str = "LastContact"
+
+        def __post_init__(self):
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", self.attribute):
+                raise ValueError(
+                    f"'{self.attribute}' cannot name a profile attribute here: letters, digits and underscores, starting with a letter."
+                )
+
+        @property
+        def reference(self) -> str:
+            """Where a flow reads the last call from, for ``session_data``."""
+            return f"$.Customer.Attributes.{self.attribute}"
+
     instance: Instance
     lex_bot: LexBot
     country_code_detection_fallback: str
@@ -272,6 +302,8 @@ class ConnectPatternProps:
     voice_provider: VoiceProviderName = "amazon"
     # How the agent hears and speaks: provider, speech recognition, turn-taking.
     voice: Optional[VoiceProfile] = None
+    # Remember each customer's last call. Off when left out.
+    call_memory: Optional[CallMemory] = None
 
     def __post_init__(self):
         if self.voice_provider not in SUPPORTED_VOICE_PROVIDERS:

@@ -167,6 +167,124 @@ def add_transfers(content: str, transfers: Sequence[Tuple[str, str, str]]) -> st
     return json.dumps(flow, indent=2, ensure_ascii=False)
 
 
+# What Connect takes in the name of a block. It refuses a flow that has a
+# block with parentheses in its name ("Invalid characters in identifier"), and
+# CloudFormation does not say which block or why. Letters, digits, spaces and
+# hyphens are in the names of the flows that are deployed.
+# What Connect is known to take in the name of a block. It refuses a
+# parenthesis ("Invalid characters in identifier"), and CloudFormation does
+# not pass that message on.
+_BLOCK_NAME = re.compile(r"[A-Za-z0-9 -]+")
+
+
+def block_names(content: str) -> List[str]:
+    return [action["Identifier"] for action in json.loads(content).get("Actions", [])]
+
+
+def check_block_names(content: str, of_the_template: Sequence[str] = ()) -> str:
+    """Refuse a flow with a block that Connect would refuse for its name.
+
+    The blocks the pattern adds to a flow are named after experiences and
+    tools. A name with other characters in it is found here, when the app is
+    synthesized, and not by a deployment that fails. The blocks
+    ``of_the_template`` are left alone: their names are the template's."""
+    wrong = [name for name in block_names(content) if name not in of_the_template and not _BLOCK_NAME.fullmatch(name)]
+
+    if wrong:
+        raise ValueError(
+            f"Connect refuses a contact flow with these block names: {', '.join(wrong)}. "
+            "Use letters, digits, spaces and hyphens in a block name. If a block is named after an experience, rename the experience."
+        )
+
+    return content
+
+
+# Where a flow finds what the agent gave as the reason for giving the call back.
+REASON_ATTRIBUTE = "$.Lex.SessionAttributes.reason"
+PROFILE_ID = f"{PROFILE_NAMESPACE}ProfileId"
+
+
+def add_call_memory(
+        content: str, function_arn: str, function_name: str, experience: str, attribute: str,
+        ends: Sequence[str], escalates: str,
+) -> str:
+    """Make a rendered flow write down how a call ended, for the caller's
+    next call.
+
+    ``ends`` are the tools with which an agent gives a call back for good:
+    the one that ends it and the one that passes the caller to a person
+    (``escalates``). Where the flow branches on such a tool, it first invokes
+    the function ``function_arn``, with the reason the agent gave, the
+    profile the flow found for the caller and the caller's number, and then
+    goes on as it did. It goes on the same when the function cannot be
+    invoked: a call ends as it would have.
+
+    A tool that transfers the caller to another flow is not the end of a
+    call, and the flow it transfers to writes the call down when it ends.
+    """
+    flow = json.loads(content)
+    checks = [
+        action for action in flow["Actions"]
+        if action["Type"] == "Compare" and action["Parameters"].get("ComparisonValue") == TOOL_ATTRIBUTE
+    ]
+
+    if len(checks) != 1:
+        raise ValueError(
+            f"A flow that remembers calls needs one block that branches on {TOOL_ATTRIBUTE}; "
+            f"the contact flow template has {len(checks)}."
+        )
+
+    (check,) = checks
+    metadata = flow.setdefault("Metadata", {}).setdefault("ActionMetadata", {})
+    place = metadata.get(check["Identifier"], {}).get("position", {"x": 0, "y": 0})
+    branches = [branch for branch in check["Transitions"]["Conditions"] if branch["Condition"]["Operands"][0] in ends]
+
+    if not branches:
+        raise ValueError(
+            f"A flow that remembers calls needs a branch for one of {', '.join(ends)} at least; "
+            "the contact flow template has none."
+        )
+
+    for number, branch in enumerate(branches):
+        tool = branch["Condition"]["Operands"][0]
+        remember, then = f"Remember the {tool} call", branch["NextAction"]
+        attributes = {
+            "summary": REASON_ATTRIBUTE,
+            "experience": experience,
+            "ended_with": tool,
+            "escalated_with": escalates,
+            "profile_id": PROFILE_ID,
+            "customer_address": DEFAULT_SESSION_DATA["customer_address"],
+            "attribute": attribute,
+        }
+
+        flow["Actions"].append({
+            "Parameters": {
+                "LambdaFunctionARN": function_arn,
+                # The caller has heard the agent's last words and waits for the line to drop.
+                "InvocationTimeLimitSeconds": "5",
+                "InvocationType": "SYNCHRONOUS",
+                "LambdaInvocationAttributes": attributes,
+                "ResponseValidation": {"ResponseType": "STRING_MAP"},
+            },
+            "Identifier": remember,
+            "Type": "InvokeLambdaFunction",
+            "Transitions": {"NextAction": then, "Errors": [{"NextAction": then, "ErrorType": "NoMatchingError"}]},
+        })
+        metadata[remember] = {
+            "position": {"x": place["x"] + 300, "y": place["y"] + 220 * (number + 1)},
+            "isFriendlyName": True,
+            "parameters": {
+                "LambdaFunctionARN": {"displayName": function_name},
+                "LambdaInvocationAttributes": {name: {"useDynamic": True} for name, value in attributes.items() if value.startswith("$.")},
+            },
+            "dynamicMetadata": {name: value.startswith("$.") for name, value in attributes.items()},
+        }
+        branch["NextAction"] = remember
+
+    return json.dumps(flow, indent=2, ensure_ascii=False)
+
+
 def add_known_callers(content: str, name: str, flow_arn: str, field: str) -> str:
     """Make a rendered flow hand the callers it knows to another flow, before
     it says anything.
