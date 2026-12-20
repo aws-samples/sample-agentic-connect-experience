@@ -489,6 +489,14 @@ def tool_steps(spans):
     return steps
 
 
+def _spoken(reply):
+    """What a reply has the caller hear, if anything: a turn ends with a
+    reply that is three dots, which nobody hears."""
+    text = ((((reply.get("response") or {}).get("value") or {}).get("text") or {}).get("value") or "")
+
+    return text.strip(". \n")
+
+
 def print_turn(replies):
     for reply in replies:
         value = (reply.get("response") or {}).get("value") or {}
@@ -511,8 +519,8 @@ def print_turn(replies):
             # What the agent leaves for the flow to say as the last thing the caller hears.
             if (passed.get(LAST_WORDS) or "").strip():
                 print(f"   the flow says: {diagnosis.short(passed[LAST_WORDS], 300)}")
-            else:
-                print("   !! it gave the tool no last words: the caller hears nothing before the flow goes on")
+            elif not any(_spoken(reply) for reply in replies):
+                print("   !! it gave the call back without a word: the caller hears nothing before the flow goes on")
 
         print(f"   (conversation {state.get('status', '?')}{', ' + state['reason'] if state.get('reason') else ''})")
     elif not replies:

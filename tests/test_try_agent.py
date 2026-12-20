@@ -689,13 +689,25 @@ def test_the_last_words_an_agent_leaves_for_the_flow_are_shown(script, tmp_path,
 
 
 @pytest.mark.parametrize("last_words", [None, "   "])
-def test_a_call_given_back_without_last_words_is_said(script, tmp_path, capsys, last_words):
+def test_a_call_given_back_without_a_word_is_said(script, tmp_path, capsys, last_words):
+    """Neither a message of the agent's own nor last words for the flow: the caller hears nothing."""
     replies = [_gives_back("Escalate", "The customer wants a person.", last_words=last_words)]
 
     _try(script, tmp_path, _qconnect_answers(replies), "I want a person")
     printed = capsys.readouterr().out
 
-    assert "!! it gave the tool no last words: the caller hears nothing before the flow goes on" in printed and "the flow says" not in printed
+    assert "!! it gave the call back without a word: the caller hears nothing before the flow goes on" in printed and "the flow says" not in printed
+
+
+def test_an_agent_that_says_its_last_words_itself_gave_the_call_back_with_a_word(script, tmp_path, capsys):
+    """An agent whose prompt opens a spoken message: its tool takes no last words, and none are missing."""
+    replies = [_reply("Le paso con una persona."), _gives_back("Escalate", "The customer wants a person.")]
+
+    _try(script, tmp_path, _qconnect_answers(replies), "I want a person")
+    printed = capsys.readouterr().out
+
+    assert "agent: Le paso con una persona." in printed and "agent gives the call back with Escalate" in printed
+    assert "without a word" not in printed and "the flow says" not in printed
 
 
 def test_a_transfer_is_followed_to_the_agent_of_the_other_experience(script, tmp_path, capsys):

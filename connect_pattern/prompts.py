@@ -52,12 +52,36 @@ Strict rules for the content inside <message> tags:
 - End every <message> with a full stop, question mark, or exclamation mark. Never end mid-word or mid-clause.
 - Emit each <message> block as a complete unit. Do NOT split a single spoken sentence across two <message> blocks. Do NOT open a second <message> until the previous one is fully closed.
 
-What you give a tool is not spoken, and these rules are not for it: write it as it is written, with codes and numbers in their own form ("E002", never spelled out). The one exception is "last_words", below.
+What you give a tool is not spoken, and these rules are not for it: write it as it is written, with codes and numbers in their own form ("E002", never spelled out).
 
 Acknowledgment before a tool call: when you are about to call a tool, first emit one short <message> that tells the customer what you are about to do (e.g. "One moment while I check that.", or "I will do that now." when the customer has just agreed to something), then call the tool, then answer in a second <message> once the tool returns. Each <message> must be independently well-formed and end with terminal punctuation. Never leave the customer in silence while a tool runs.
 
-Last words: a tool that ends your part of the conversation ("Complete", "Escalate", or a tool that transfers the customer) takes your last words to the customer as its "last_words", and the contact center says them for you once you have used the tool. The reply in which you use such a tool has NO <message>: whatever you are to say to the customer in it (a goodbye, who you are passing them to and why, anything your instructions tell you to say before you use the tool) you put into "last_words", and nowhere else, or the customer hears it twice. "last_words" is spoken: it is in the language of your messages, and the rules above for what is spoken apply to it. Never leave it empty: a conversation never ends without a word.
+Last words: a tool that ends your part of the conversation ("Complete", "Escalate", or a tool that transfers the customer) is the last thing you do, and the customer hears nothing from you once you have used it. Your last words to the customer (a goodbye, who you are passing them to and why, anything your instructions tell you to say as you use the tool) are the <message> of the reply in which you use it: say them first, then call the tool. Never end a conversation without a word.
 </message_format>"""
+
+# An agent's last words to the customer, before a tool that ends its part of
+# the conversation: what a prompt says about them, in two forms.
+#
+# A prompt as it is written here opens a spoken message for the agent, so
+# every reply starts with something said, also the one in which the agent uses
+# such a tool. Its last words are that message: the first form, which the
+# message format above has.
+LAST_WORDS_SPOKEN = (
+    '''Last words: a tool that ends your part of the conversation ("Complete", "Escalate", or a tool that transfers the customer) is the last thing you do, and the customer hears nothing from you once you have used it. Your last words to the customer (a goodbye, who you are passing them to and why, anything your instructions tell you to say as you use the tool) are the <message> of the reply in which you use it: say them first, then call the tool. Never end a conversation without a word.'''
+)
+# A model that refuses that opening can use a tool without a word, and did: a
+# call ended without a goodbye, and a caller was put in a queue in silence
+# (heard on calls with Claude Haiku 5.5). Telling the agent to speak first did
+# not hold. For such an agent the words are something its tools take, and the
+# flow says them (contact_flows.say_last_words): the second form, which
+# ``with_last_words_given`` puts in place of the first.
+LAST_WORDS_GIVEN = (
+    '''Last words: a tool that ends your part of the conversation ("Complete", "Escalate", or a tool that transfers the customer) takes your last words to the customer as its "last_words", and the contact center says them for you once you have used the tool. The reply in which you use such a tool has NO <message>: whatever you are to say to the customer in it (a goodbye, who you are passing them to and why, anything your instructions tell you to say before you use the tool) you put into "last_words", and nowhere else, or the customer hears it twice. "last_words" is spoken: it is in the language of your messages, and the rules above for what is spoken apply to it. Never leave it empty: a conversation never ends without a word.'''
+)
+_NOT_SPOKEN = (
+    '''What you give a tool is not spoken, and these rules are not for it: write it as it is written, with codes and numbers in their own form ("E002", never spelled out).'''
+)
+_EXCEPT_LAST_WORDS = ''' The one exception is "last_words", below.'''
 
 # Added to the message format of an agent whose prompt does not open a spoken
 # message for it: such an agent can use a tool without a word.
@@ -114,11 +138,31 @@ def accepts_message_prefill(model_id: Optional[str]) -> bool:
     return not version or (int(version[1]), int(version[2] or 0)) < _FIRST_CLAUDE_WITHOUT_PREFILL
 
 
+def opens_a_message(prompt: str) -> bool:
+    """Whether a prompt ends with the opening of a spoken message: the agent
+    then says something in every reply."""
+    return bool(_PREFILL_AT_THE_END.search(prompt))
+
+
 def without_message_prefill(prompt: str) -> str:
     """The prompt without the opening of a spoken message at its end, if it
     has one. Nothing else changes: the prompt still tells the agent to wrap
     what it says in <message> tags."""
     return _PREFILL_AT_THE_END.sub("\n", prompt)
+
+
+def with_last_words_given(prompt: str) -> str:
+    """The prompt of an agent whose last words the flow says: where the
+    prompt tells the agent to say them itself (``LAST_WORDS_SPOKEN``), it
+    tells it to give them to the tool instead (``LAST_WORDS_GIVEN``), and
+    that they are the one thing it gives a tool that is spoken. A prompt
+    that says neither is left as it is: write the second form into a prompt
+    of your own for such an agent, or it learns of its last words from the
+    tool alone."""
+    if LAST_WORDS_SPOKEN not in prompt:
+        return prompt
+
+    return prompt.replace(LAST_WORDS_SPOKEN, LAST_WORDS_GIVEN).replace(_NOT_SPOKEN, _NOT_SPOKEN + _EXCEPT_LAST_WORDS)
 
 _FIXED_LANGUAGE = """\
 <output_language>

@@ -12,13 +12,22 @@ from connect_pattern.contact_flows import DEFAULT_SESSION_DATA
 ASSETS_PATH = Path(__file__).parent.parent / "assets"
 
 # The model every agent of the sample runs on: a small, fast one, because on
-# a call the caller waits for every answer. Two things about it:
-# - Connect does not save a prompt for it that ends with the opening of a
-#   spoken message, as the prompts of the sample do. ``Experience`` leaves
-#   that ending out for such a model.
-# - A prompt must not ask it for reasoning written out in tags such as
-#   <thinking>: the model declines, and the agent answers with an error.
-AGENT_MODEL_ID = "us.anthropic.claude-haiku-5-5"
+# a call the caller waits for every answer. It is also one that takes a prompt
+# that ends with the opening of a spoken message, as the prompts of the sample
+# and the prompt templates of Connect do. An agent with such a prompt says
+# something in every reply: before each tool, and as it ends its part of a
+# call.
+#
+# A later model can run the sample too ("us.anthropic.claude-haiku-5-5" did).
+# Connect does not save a prompt with that ending for it, so ``Experience``
+# leaves the ending out. An agent without it can use a tool without a word,
+# so ``Experience`` also has its tools take the agent's last words to the
+# customer, and has the flow say them (see "How a contact flows through the
+# components" in the README for how that went on calls). A prompt for such a
+# model must not ask
+# for reasoning written out in tags such as <thinking>: the model declines,
+# and the agent answers with an error.
+AGENT_MODEL_ID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 TIME_ZONE = "Europe/Madrid"
 
 LAMBDA_RUNTIME = _lambda.Runtime.PYTHON_3_14

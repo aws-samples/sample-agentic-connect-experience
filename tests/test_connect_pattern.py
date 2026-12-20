@@ -29,12 +29,25 @@ from connect_pattern.contact_flows import (
     AGENTIC_VOICE_FLOW_PATH, add_call_memory, add_escalation_summary, check_block_names, profile_fields, render_flow_template,
     say_last_words,
 )
-from connect_pattern.prompts import NO_VALUE, accepts_message_prefill, voice_agent_prompt, without_message_prefill
+from connect_pattern.prompts import (
+    LAST_WORDS_GIVEN,
+    LAST_WORDS_SPOKEN,
+    NO_VALUE,
+    accepts_message_prefill,
+    opens_a_message,
+    voice_agent_prompt,
+    with_last_words_given,
+    without_message_prefill,
+)
 from connect_pattern.props import check_tool_inputs
 from stacks import ChargerDoctorStack, CustomerSupportStack, FrontDoorStack, SharedStack, SignUpStack, TechnicianVisitStack
 from stacks.common import AGENT_MODEL_ID
 
 PROMPT = voice_agent_prompt(role="You take orders for a pizzeria.", instructions=["Ask what the customer wants."])
+# A model that refuses a prompt which ends with the opening of a spoken
+# message, as PROMPT does: its agent can use a tool without a word, so its
+# tools take its last words to the customer and its flow says them.
+NO_OPENING = "us.anthropic.claude-haiku-5-5"
 # Where the tests write the schema files of the tools they make up.
 TOOL_SCHEMAS = Path(tempfile.mkdtemp())
 LANGUAGES = DEFAULT_LANG_DEFINITION
@@ -760,8 +773,7 @@ def test_the_two_tools_that_give_the_contact_back_are_the_ones_connect_reserves(
     agent whose tool was called "COMPLETE" could not be handed a conversation
     ("must configure the reserved 'Complete' RETURN_TO_CONTROL tool"), and
     agents with the two tools in this shape, which is the one the agents AWS
-    ships have, could: a name, a type, a reason, and no tool ID. Each takes
-    the agent's last words to the customer as well, for the flow to say."""
+    ships have, could: a name, a type, a reason, and no tool ID."""
     stack, pattern = _pattern(app)
     _experience(stack, pattern)
 
@@ -771,11 +783,80 @@ def test_the_two_tools_that_give_the_contact_back_are_the_ones_connect_reserves(
     for tool, name in ((complete, "Complete"), (escalate, "Escalate")):
         assert set(tool) == {"ToolName", "ToolType", "Description", "Instruction", "InputSchema"}
         assert (tool["ToolName"], tool["ToolType"]) == (name, "RETURN_TO_CONTROL")
-        assert list(tool["InputSchema"]["properties"]) == ENDS_WITH and tool["InputSchema"]["required"] == ENDS_WITH
+        assert list(tool["InputSchema"]["properties"]) == ["reason"] and tool["InputSchema"]["required"] == ["reason"]
         assert tool["Instruction"]["Instruction"].startswith("Use this tool when ")
 
 
+# What a tool that ends the agent's part takes when the flow says the agent's last words.
 ENDS_WITH = ["last_words", "reason"]
+
+
+def test_an_agent_whose_prompt_opens_a_message_says_its_last_words_itself(app):
+    """Such an agent says something in every reply, so also in the one in
+    which it ends its part of the call. Its tools take a reason and nothing
+    else, its flow says nothing for it, and its prompt tells it to say its
+    last words before it uses the tool."""
+    stack, pattern = _pattern(app)
+    orders = _experience(stack, pattern, "Orders")
+    desk = _experience(stack, pattern, "Desk", transfers=[Transfer(orders, when="Use this tool when the customer wants to order.")])
+    template = Template.from_stack(stack)
+
+    assert opens_a_message(PROMPT) and desk.flow_says_last_words is False and desk.prompt == PROMPT
+    (_, agent) = _only(template, "AWS::Wisdom::AIAgent", lambda name, _: name.startswith("DeskDeskAgent"))
+    tools = {tool["ToolName"]: tool["InputSchema"] for tool in agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]}
+
+    assert list(tools) == ["Complete", "Escalate", "TransferToOrders"]
+    assert all(list(inputs["properties"]) == ["reason"] and inputs["required"] == ["reason"] for inputs in tools.values())
+    # The flow goes from the agent straight to the branch on the tool it used.
+    flow = _flow(template, "Desk")
+    given_back = _action(flow, "ConnectParticipantWithLexBot")["Transitions"]["Errors"]
+
+    assert "Say the last words" not in [action["Identifier"] for action in flow["Actions"]]
+    assert {error["ErrorType"]: error["NextAction"] for error in given_back}["NoMatchingCondition"] == "Check contact attributes"
+    assert LAST_WORDS_SPOKEN in desk.prompt and "last_words" not in desk.prompt
+
+
+@pytest.mark.parametrize("model_id, prompt, why", [
+    # A model that refuses the opening: the experience leaves it out, and the agent can then use a tool without a word.
+    (NO_OPENING, PROMPT, "the model refuses the opening"),
+    # A prompt written without it, for an agent that must sometimes say nothing.
+    (None, voice_agent_prompt(role="You take orders.", instructions=["Take the order."], message_prefill=False), "the prompt has no opening"),
+])
+def test_an_agent_that_can_use_a_tool_without_a_word_has_its_last_words_said_by_the_flow(app, model_id, prompt, why):
+    stack, pattern = _pattern(app)
+    experience = _experience(stack, pattern, model_id=model_id, prompt=prompt)
+    template = Template.from_stack(stack)
+
+    assert experience.flow_says_last_words is True, why
+    assert all(tool["InputSchema"]["required"][0] == "last_words" for tool in _tools(template)), why
+    assert _action_by_id(_flow(template, "Orders"), "Say the last words")["Parameters"]["Text"] == "$.Lex.SessionAttributes.last_words", why
+    # Its prompt is saved without the opening, and tells it to give its last words to the tool.
+    assert not opens_a_message(experience.prompt) and LAST_WORDS_GIVEN in experience.prompt and LAST_WORDS_SPOKEN not in experience.prompt, why
+
+
+def test_an_experience_can_say_that_its_flow_says_no_last_words(app):
+    """For an agent that is meant to end a call in silence: one that only
+    ends the calls another agent hands back to it, after that agent's
+    goodbye. Whatever the flow said for it would be a second goodbye."""
+    stack, pattern = _pattern(app)
+    silent = voice_agent_prompt(role="You route calls.", instructions=["Say NOTHING when a call comes back to you."], message_prefill=False)
+    experience = _experience(stack, pattern, prompt=silent, flow_says_last_words=False)
+    template = Template.from_stack(stack)
+
+    assert experience.flow_says_last_words is False and experience.prompt == silent
+    assert all(tool["InputSchema"]["required"] == ["reason"] for tool in _tools(template))
+    assert "Say the last words" not in [action["Identifier"] for action in _flow(template, "Orders")["Actions"]]
+
+
+def test_a_flow_cannot_say_the_last_words_of_an_agent_that_says_them_itself(app):
+    """The customer would hear them twice in every call."""
+    stack, pattern = _pattern(app)
+
+    with pytest.raises(ValueError, match="ends with the opening of a spoken message, so the agent says its last words itself"):
+        _experience(stack, pattern, flow_says_last_words=True)
+
+    # For a model that refuses the opening, asking for it changes nothing.
+    assert _experience(stack, pattern, "Returns", model_id=NO_OPENING, flow_says_last_words=True).flow_says_last_words is True
 
 
 def test_a_tool_that_ends_the_agents_part_takes_its_last_words_for_the_flow_to_say(app):
@@ -785,8 +866,8 @@ def test_a_tool_that_ends_the_agents_part_takes_its_last_words_for_the_flow_to_s
     word (seen on calls). So the words are something the tool takes, which
     the agent cannot leave out, and the flow says them."""
     stack, pattern = _pattern(app)
-    orders = _experience(stack, pattern, "Orders")
-    _experience(stack, pattern, "Desk", transfers=[Transfer(orders, when="Use this tool when the customer wants to order.")])
+    orders = _experience(stack, pattern, "Orders", model_id=NO_OPENING)
+    _experience(stack, pattern, "Desk", model_id=NO_OPENING, transfers=[Transfer(orders, when="Use this tool when the customer wants to order.")])
     (_, agent) = _only(Template.from_stack(stack), "AWS::Wisdom::AIAgent", lambda name, _: name.startswith("DeskDeskAgent"))
     tools = {tool["ToolName"]: tool["InputSchema"] for tool in agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]}
 
@@ -812,7 +893,7 @@ def test_a_tool_that_ends_the_agents_part_takes_its_last_words_for_the_flow_to_s
 
 def test_a_flow_says_the_last_words_of_its_agent_before_it_looks_at_the_tool(app):
     stack, pattern = _pattern(app)
-    _experience(stack, pattern, "Orders")
+    _experience(stack, pattern, "Orders", model_id=NO_OPENING)
     flow = _flow(Template.from_stack(stack), "Orders")
     said = _action_by_id(flow, "Say the last words")
 
@@ -1007,8 +1088,10 @@ def test_the_opening_of_a_message_can_be_taken_off_the_end_of_a_prompt():
     (None, PROMPT),
     ("us.anthropic.claude-haiku-4-5-20251001-v1:0", PROMPT),
     # Connect refuses to save a prompt with that ending for this model: the
-    # deployment of the stack fails.
-    ("us.anthropic.claude-haiku-5-5", without_message_prefill(PROMPT)),
+    # deployment of the stack fails. Without it the agent can use a tool
+    # without a word, so the prompt also tells it to give its last words to
+    # the tool that ends its part of the call.
+    ("us.anthropic.claude-haiku-5-5", with_last_words_given(without_message_prefill(PROMPT))),
 ])
 def test_experience_leaves_the_opening_of_a_message_out_for_a_model_that_refuses_it(app, model_id, saved):
     stack, pattern = _pattern(app)
@@ -1461,8 +1544,8 @@ def test_the_agent_gets_one_tool_for_each_experience_it_can_transfer_its_caller_
     # What the experience says about the other one is all its agent knows about the tool.
     assert to_orders["Instruction"] == {"Instruction": WHEN_ORDERS} and to_returns["Instruction"] == {"Instruction": WHEN_RETURNS}
     assert to_orders["Description"] == "Transfer the customer to Orders."
-    # Like the reserved tools: it gives the contact back to the flow with last words and a reason, and has no ID.
-    assert to_orders["InputSchema"]["required"] == ENDS_WITH and "ToolId" not in to_orders
+    # Like the reserved tools: it gives the contact back to the flow with a reason, and has no ID.
+    assert to_orders["InputSchema"]["required"] == ["reason"] and "ToolId" not in to_orders
 
     # A name a model accepts for a tool, whatever the experience is called.
     assert transfer_tool_name("Order desk #2 (Madrid)") == "TransferToOrderdesk2Madrid"
@@ -2038,7 +2121,7 @@ def test_a_flow_template_without_the_branch_on_the_tool_cannot_remember_calls():
 # --- Escalation summary: what the person who takes a call is told -------------------------------------
 
 SAID = ["reason", "customer_intent", "summary", "sentiment"]
-# With what every tool that ends the agent's part takes first: what the customer hears.
+# With what the tool takes first when the flow says the agent's last words: what the customer hears.
 ASKED_FOR = ["last_words", *SAID]
 
 
@@ -2073,10 +2156,10 @@ def test_a_pattern_tells_the_person_nothing_about_a_call_unless_asked(app):
 
     assert pattern.escalation_summary is None and pattern.escalation_summary_flow is None
     assert _flow_types(template) == ["CONTACT_FLOW", "CUSTOMER_QUEUE"]
-    # The tool takes the last words and a reason, and the flow queues the caller at once.
+    # The tool takes a reason, and the flow queues the caller at once.
     inputs = _escalate_inputs(template)
 
-    assert list(inputs["properties"]) == ENDS_WITH and inputs["required"] == ENDS_WITH
+    assert list(inputs["properties"]) == ["reason"] and inputs["required"] == ["reason"]
     assert inputs["properties"]["reason"] == {"type": "string", "description": "Why the customer needs a human agent, in one sentence"}
     flow = _flow(template, "Orders")
     branches = {branch["Condition"]["Operands"][0]: branch["NextAction"] for branch in _action(flow, "Compare", "Check contact attributes")["Transitions"]["Conditions"]}
@@ -2087,13 +2170,19 @@ def test_a_pattern_tells_the_person_nothing_about_a_call_unless_asked(app):
 def test_the_tool_that_passes_a_caller_on_asks_the_agent_for_what_the_person_is_told(app):
     stack, pattern = _summarizing(app)
     _experience(stack, pattern)
+    _experience(stack, pattern, "Returns", model_id=NO_OPENING)
     template = Template.from_stack(stack)
-    inputs = _escalate_inputs(template)
+    (_, agent) = _only(template, "AWS::Wisdom::AIAgent", lambda name, _: name.startswith("OrdersOrdersAgent"))
+    inputs = agent["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"][1]["InputSchema"]
 
-    assert list(inputs["properties"]) == ASKED_FOR and inputs["required"] == ASKED_FOR
+    assert list(inputs["properties"]) == SAID and inputs["required"] == SAID
     assert inputs["properties"]["reason"] == {"type": "string", "description": "Why the customer needs a human agent, in one sentence"}
-    # The last words are those of someone who passes a customer on, not a goodbye.
-    assert inputs["properties"]["last_words"]["description"].startswith("What you tell the customer as you pass them to a person: that a person is taking over, and why.")
+    # An agent whose flow says its last words is asked for those first: the words of someone who passes a customer on, not a goodbye.
+    (_, other) = _only(template, "AWS::Wisdom::AIAgent", lambda name, _: name.startswith("ReturnsReturnsAgent"))
+    theirs = other["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"][1]["InputSchema"]
+
+    assert list(theirs["properties"]) == ASKED_FOR and theirs["required"] == ASKED_FOR
+    assert theirs["properties"]["last_words"]["description"].startswith("What you tell the customer as you pass them to a person: that a person is taking over, and why.")
     assert "what the customer asked for and what you did or tried" in inputs["properties"]["summary"]["description"]
     # What a value may be is said in words. The example of the Connect guide limits the summary with a number
     # ("maxLength": 500), and a number in the schema of a tool does not survive CloudFormation: see
@@ -2101,13 +2190,16 @@ def test_the_tool_that_passes_a_caller_on_asks_the_agent_for_what_the_person_is_
     assert "500 characters at most" in inputs["properties"]["summary"]["description"]
     assert inputs["properties"]["sentiment"]["description"].endswith("One of these words: positive, neutral, frustrated")
 
-    for tool in _tools(template):
+    every_tool = [
+        tool for one in template.find_resources("AWS::Wisdom::AIAgent").values()
+        for tool in one["Properties"]["Configuration"]["OrchestrationAIAgentConfiguration"]["ToolConfigurations"]
+    ]
+
+    for tool in every_tool:
         assert _keywords(tool["InputSchema"]) <= {"type", "description", "properties", "required", "items"}, tool["ToolName"]
 
-    # The tool that ends a call is as it was.
-    (complete,) = [tool for tool in _tools(template) if tool["ToolName"] == "Complete"]
-
-    assert list(complete["InputSchema"]["properties"]) == ENDS_WITH
+    # The tool that ends a call is as it was, for the one agent and for the other.
+    assert [list(tool["InputSchema"]["properties"]) for tool in every_tool if tool["ToolName"] == "Complete"] == [["reason"], ENDS_WITH]
 
 
 def test_the_agent_can_be_told_which_language_to_write_in_for_the_person(app):
@@ -2287,7 +2379,7 @@ def test_the_summary_is_also_for_an_experience_in_a_stack_of_its_own(app):
     # The flow that shows the summary is the pattern's: one for every experience.
     assert _flow_types(template) == ["CONTACT_FLOW"] and _flow_types(Template.from_stack(shared)) == ["CONTACT_FLOW", "CUSTOMER_QUEUE"]
     assert any("EscalationSummaryFlow" in json.dumps(reference) for reference in _flow_references(template, "Orders"))
-    assert list(_escalate_inputs(template)["properties"]) == ASKED_FOR
+    assert list(_escalate_inputs(template)["properties"]) == SAID
 
 
 @pytest.mark.parametrize("arguments, problem", [
@@ -3102,7 +3194,7 @@ def test_the_sample_remembers_each_customers_last_call(sample):
     assert "or there is a safety concern (rule 10)" in doctor
     assert "Read it once GET_CHARGER_STATUS has answered, and hold it against what the charger reports now" in doctor
     # The customer hears why, in the reply that passes them on, and so does whoever takes the call.
-    assert "tell the customer in its last words that the error has come back after the restart of their last call" in doctor
+    assert "tell the customer in your last words that the error has come back after the restart of their last call" in doctor
     assert "In the reason you give that tool, name the charger, the error, and that it came back after a restart" in doctor
     # What it writes down as a call ends is what the next call is told.
     assert "In the reason you give the tool, name the charger, the error and what you did" in doctor
@@ -3127,7 +3219,7 @@ def test_the_sample_tells_the_person_who_takes_a_call_what_it_is_about(sample):
         ("CustomerSupportStack", "CustomerSupport"), ("TechnicianVisitStack", "TechnicianVisit"),
         ("ChargerDoctorStack", "ChargerDoctor"), ("FrontDoorStack", "FrontDoor"), ("SignUpStack", "SignUp"),
     ]:
-        assert list(_escalate_inputs(templates[stack])["properties"]) == ASKED_FOR, stack
+        assert list(_escalate_inputs(templates[stack])["properties"]) == SAID, stack
 
         # No tool of any agent of the sample is defined with more than the tools that are known to work.
         for agent in templates[stack].find_resources("AWS::Wisdom::AIAgent").values():
@@ -3396,60 +3488,88 @@ def test_sample_agents_search_the_shared_support_articles(sample):
 
 
 def test_sample_prompts_suit_the_model_the_sample_runs_on(sample):
-    """Every agent of the sample runs on one model, Claude Haiku 5.5. Connect
-    does not save a prompt for it that ends with the opening of a message.
-    And the model declines a prompt that asks for reasoning written out in
-    tags: the agent then answers with an error (Connect guide, "Remove
-    reasoning instructions for specific models")."""
+    """Every agent of the sample runs on one model, Claude Haiku 4.5, which
+    takes a prompt that ends with the opening of a spoken message: the agent
+    then says something in every reply. No prompt asks for reasoning written
+    out in tags, so the sample also runs on a later model that declines
+    that (Connect guide, "Remove reasoning instructions for specific
+    models")."""
     _, templates = sample
 
-    assert AGENT_MODEL_ID == "us.anthropic.claude-haiku-5-5"
+    assert AGENT_MODEL_ID == "us.anthropic.claude-haiku-4-5-20251001-v1:0" and accepts_message_prefill(AGENT_MODEL_ID)
 
     for stack in ["CustomerSupportStack", "ChargerDoctorStack", "TechnicianVisitStack", "FrontDoorStack", "SignUpStack"]:
         (prompt,) = templates[stack].find_resources("AWS::Wisdom::AIPrompt").values()
         text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
 
         assert prompt["Properties"]["ModelId"] == AGENT_MODEL_ID, stack
-        # Connect does not save a prompt for this model that ends with the
-        # opening of a message (a deployment of the sample failed on it).
-        assert text.rstrip().endswith('- "{{$.conversationHistory}}"'), f"{stack}: the prompt ends with an assistant message"
+        assert opens_a_message(text), f"{stack}: the prompt does not end with the opening of a message"
+        # For a model that refuses that ending (a deployment of the sample failed on one), it is left out.
+        assert without_message_prefill(text).rstrip().endswith('- "{{$.conversationHistory}}"'), stack
         assert not re.search(r"<\s*/?\s*(thinking|reasoning|scratchpad)\b", text, re.IGNORECASE), f"{stack}: the prompt asks for reasoning in tags"
 
 
-LAST_WORDS = "Never leave it empty: a conversation never ends without a word."
-
-
-def test_voice_agent_prompt_tells_the_agent_to_give_its_last_words_to_the_tool_that_ends_the_conversation():
+def test_voice_agent_prompt_tells_the_agent_what_its_last_words_are():
     """Nothing is heard from the agent after a tool that gives the contact
-    back, and an agent told to speak first did not always: a call ended on
-    the customer's "no, nothing else" without a goodbye, and a caller was put
-    in a queue without a word (heard on calls). The tool takes the words, and
-    the flow says them."""
+    back. A prompt as it is written opens a spoken message for the agent, so
+    the agent speaks in the reply in which it uses such a tool: its last
+    words are that message."""
     yaml = pytest.importorskip("yaml")
     arguments = dict(role="You take orders.", instructions=["Take the order."])
 
     for prompt in (voice_agent_prompt(**arguments), voice_agent_prompt(**arguments, message_prefill=False)):
         system = yaml.safe_load(prompt)["system"]
-        (rule,) = [line for line in system.splitlines() if line.endswith(LAST_WORDS)]
+        (rule,) = [line for line in system.splitlines() if line.startswith("Last words:")]
 
+        assert rule == LAST_WORDS_SPOKEN
         assert rule.startswith('Last words: a tool that ends your part of the conversation ("Complete", "Escalate", or a tool that transfers the customer)')
-        assert 'takes your last words to the customer as its "last_words", and the contact center says them for you' in rule
-        # Said once: by the flow, and so not by the agent in that reply.
-        assert "The reply in which you use such a tool has NO <message>" in rule and "or the customer hears it twice" in rule
-        # What an instruction tells the agent to say as it ends its part goes there too.
-        assert "anything your instructions tell you to say before you use the tool" in rule
-        # They are spoken, unlike anything else a tool is given.
-        assert '"last_words" is spoken: it is in the language of your messages, and the rules above for what is spoken apply to it' in rule
+        assert "are the <message> of the reply in which you use it: say them first, then call the tool." in rule
+        assert rule.endswith("Never end a conversation without a word.")
+        # What an instruction tells the agent to say as it ends its part is among them.
+        assert "anything your instructions tell you to say as you use the tool" in rule
         assert system.index("<message_format>") < system.index(rule) < system.index("</message_format>")
-        # The old rule is gone: it had the agent say them.
-        assert "first emit one short <message> with your last words" not in system
+        # Nothing of a tool that takes them: this agent has none.
+        assert "last_words" not in system
         # Also before an action: a restart the customer had just agreed to
         # ran in silence when the example only spoke of checking.
         assert 'or "I will do that now." when the customer has just agreed to something' in system
 
 
+def test_a_prompt_can_be_turned_into_one_for_an_agent_whose_flow_says_its_last_words():
+    """An agent on a model that refuses the opening of a message can use a
+    tool without a word, and an agent told to speak first did not always: a
+    call ended on the customer's "no, nothing else" without a goodbye, and a
+    caller was put in a queue without a word (heard on calls). For such an
+    agent the tool takes the words and the flow says them, and the prompt has
+    to say so in place of what it said."""
+    yaml = pytest.importorskip("yaml")
+    written = voice_agent_prompt(role="You take orders.", instructions=["Take the order."])
+    turned = with_last_words_given(written)
+    system = yaml.safe_load(turned)["system"]
+    (rule,) = [line for line in system.splitlines() if line.startswith("Last words:")]
+
+    assert rule == LAST_WORDS_GIVEN and LAST_WORDS_SPOKEN not in turned
+    assert 'takes your last words to the customer as its "last_words", and the contact center says them for you' in rule
+    # Said once: by the flow, and so not by the agent in that reply.
+    assert "The reply in which you use such a tool has NO <message>" in rule and "or the customer hears it twice" in rule
+    # What an instruction tells the agent to say as it ends its part goes there too.
+    assert "anything your instructions tell you to say before you use the tool" in rule
+    # They are spoken, unlike anything else a tool is given.
+    assert '"last_words" is spoken: it is in the language of your messages, and the rules above for what is spoken apply to it' in rule
+    assert rule.endswith("Never leave it empty: a conversation never ends without a word.")
+    # Nothing else of the prompt changes, and turning it twice changes nothing more.
+    assert turned.replace(LAST_WORDS_GIVEN, LAST_WORDS_SPOKEN).replace(BUT_LAST_WORDS, WRITTEN_AS_IT_IS) == written
+    assert with_last_words_given(turned) == turned
+    # A prompt of one's own that says nothing of last words is left alone,
+    # also where it has other sentences of the message format.
+    for own in ('system: Be brief.\nmessages:\n- "{{$.conversationHistory}}"\n', written.replace(LAST_WORDS_SPOKEN, "Say goodbye before you go.")):
+        assert with_last_words_given(own) == own
+
+
 WRITTEN_AS_IT_IS = ('What you give a tool is not spoken, and these rules are not for it: write it as it is written, with codes and '
-                    'numbers in their own form ("E002", never spelled out). The one exception is "last_words", below.')
+                    'numbers in their own form ("E002", never spelled out).')
+# For an agent whose flow says its last words, those are the one thing it gives a tool that is spoken.
+BUT_LAST_WORDS = WRITTEN_AS_IT_IS + ' The one exception is "last_words", below.'
 
 
 def test_voice_agent_prompt_keeps_the_spoken_form_out_of_what_a_tool_is_given():
@@ -3460,7 +3580,8 @@ def test_voice_agent_prompt_keeps_the_spoken_form_out_of_what_a_tool_is_given():
     yaml = pytest.importorskip("yaml")
     system = yaml.safe_load(voice_agent_prompt(role="You take orders.", instructions=["Take the order."]))["system"]
 
-    assert system.count(WRITTEN_AS_IT_IS) == 1
+    assert system.count(WRITTEN_AS_IT_IS) == 1 and BUT_LAST_WORDS not in system
+    assert with_last_words_given(system).count(BUT_LAST_WORDS) == 1
     # Right after the rules it sets a limit to, and inside the section on what is spoken.
     assert system.index("spell it out with hyphens") < system.index(WRITTEN_AS_IT_IS) < system.index("Acknowledgment before a tool call")
     assert system.index("<message_format>") < system.index(WRITTEN_AS_IT_IS) < system.index("</message_format>")
@@ -3474,11 +3595,14 @@ def test_every_sample_agent_keeps_the_spoken_form_out_of_what_a_tool_is_given(sa
         (prompt,) = templates[stack].find_resources("AWS::Wisdom::AIPrompt").values()
         text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
 
-        assert text.count(WRITTEN_AS_IT_IS) == 1, stack
+        assert text.count(WRITTEN_AS_IT_IS) == 1 and BUT_LAST_WORDS not in text, stack
+        assert with_last_words_given(text).count(BUT_LAST_WORDS) == 1, stack
 
 
-def test_every_sample_agent_is_told_to_give_its_last_words_to_the_tool_that_ends_the_conversation(sample):
-    """The prompts written by hand too, and every flow says them."""
+def test_every_sample_agent_says_its_last_words_itself(sample):
+    """The sample runs on a model that takes a prompt which opens a spoken
+    message, so its agents speak in every reply. The prompts written by hand
+    too."""
     _, templates = sample
 
     for stack, experience in [
@@ -3488,19 +3612,35 @@ def test_every_sample_agent_is_told_to_give_its_last_words_to_the_tool_that_ends
         (prompt,) = templates[stack].find_resources("AWS::Wisdom::AIPrompt").values()
         text = prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
 
-        assert text.count(LAST_WORDS) == 1, stack
-        # No rule of the experience still has the agent say its goodbye itself and then use the tool.
-        assert "say goodbye in one short sentence and use" not in text and "without saying goodbye first" not in text, stack
-        assert "first emit one short <message> with your last words" not in text, stack
-        # Every tool that ends the agent's part asks for them, and the flow says them.
+        assert text.count(LAST_WORDS_SPOKEN) == 1 and "last_words" not in text, stack
+        # No tool that ends the agent's part asks for them, and the flow says nothing for the agent.
         ending = [tool for tool in _tools(templates[stack]) if tool["ToolType"] == "RETURN_TO_CONTROL"]
 
-        assert len(ending) >= 2 and all(tool["InputSchema"]["required"][0] == "last_words" for tool in ending), stack
-        assert _action_by_id(_flow(templates[stack], experience), "Say the last words")["Parameters"]["Text"] == "$.Lex.SessionAttributes.last_words", stack
+        assert len(ending) >= 2 and all(tool["InputSchema"]["required"][0] == "reason" for tool in ending), stack
+        assert not any("last_words" in tool["InputSchema"]["properties"] for tool in ending), stack
+        assert "Say the last words" not in [action["Identifier"] for action in _flow(templates[stack], experience)["Actions"]], stack
+        # A rule that ends a call says what the agent's last words are, in words that hold whoever says them:
+        # the agent, or for another model the flow.
+        assert "as its last words" not in text and "in its last words" not in text, stack
+        assert "say goodbye in one short sentence and use" not in text and "without saying goodbye first" not in text, stack
         # No rule that ends the call on a question: "confirm there is nothing
         # else" was read as asking, and the customer's "no" was then answered
         # with the tool alone.
         assert "confirm there is nothing else you can help with and use" not in text, stack
+        # On a model that refuses the opening the same prompt has the agent give its last words to the tool.
+        turned = with_last_words_given(without_message_prefill(text))
+
+        assert turned.count(LAST_WORDS_GIVEN) == 1 and LAST_WORDS_SPOKEN not in turned and not opens_a_message(turned), stack
+
+    # Four of the five end calls with a goodbye, and say so in those words.
+    goodbyes = [
+        stack for stack in templates if stack != "AgenticConnectStack"
+        and 'use the "Complete" tool, with a goodbye of one short sentence as your last words' in _only(
+            templates[stack], "AWS::Wisdom::AIPrompt", lambda *_: True)[1]["Properties"]["TemplateConfiguration"][
+                "TextFullAIPromptEditTemplateConfiguration"]["Text"]
+    ]
+
+    assert sorted(goodbyes) == ["ChargerDoctorStack", "CustomerSupportStack", "FrontDoorStack", "SignUpStack"]
 
 
 def test_sample_prompts_name_the_two_tools_that_give_the_contact_back_as_the_agent_has_them(sample):

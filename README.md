@@ -100,9 +100,13 @@ flowchart TD
 
 The interaction loop between `Get customer input`, the Q in Connect assistant, and the orchestration agent runs once per customer utterance and keeps looping until the agent invokes one of the two `RETURN_TO_CONTROL` tools (`Complete` or `Escalate`) that hand control back to the contact flow. Those are the names Connect reserves for the two tools; an agent needs them under exactly these names to be handed a conversation by another agent.
 
-Each of these tools takes the agent's last words to the customer (`last_words`): a goodbye, or who they are being passed to and why. The flow says them, in the agent's voice, before it looks at which tool it was. An agent that has handed control back has no turn left to speak in, and one that is told to speak first and then use the tool does not always: a call can end without a goodbye, or a caller can be queued without a word. What the flow says, it says every time. So the reply in which an agent uses such a tool has no spoken message, and `voice_agent_prompt` tells it so.
+An agent that has handed control back has no turn left to speak in, so what the customer hears last has to be said before that: a goodbye, or who they are being passed to and why. Who says it depends on the agent's prompt.
 
-An agent does not always keep to that. On the sample's calls with Claude Haiku 5.5, agents mostly ended a call as told, with the goodbye in the last words and nothing said. When they passed a caller on, to another experience or to a person, they often said so in a message of their own and gave the tool much the same words, and the customer heard the hand-over twice: about half of the endings of the sample's call tests went that way. Rewording the prompt, the tool and the instructions did not stop it. It is the lesser of two faults, as the alternative was a caller queued without a word, and no sample test fails on it. A call test can check for it with `last_words_once`.
+A prompt that ends with the opening of a spoken message, as the prompts of the sample and the prompt templates of Connect do, has the agent say something in every reply. Such an agent says its last words itself, in the reply in which it uses the tool. The sample's agents work that way, on Claude Haiku 4.5.
+
+Some models refuse a prompt that ends that way (see [`Experience`](#experience)), and an agent without that ending can use a tool without a word. On calls with Claude Haiku 5.5 it did: a call ended without a goodbye, and a caller was queued in silence. Telling the agent to speak first did not hold. For such an agent, `Experience` has each of these tools take the agent's last words to the customer (`last_words`), and the flow says them, in the agent's voice, before it looks at which tool it was. What the flow says, it says every time. The prompt of the agent then tells it to say nothing itself in that reply.
+
+An agent does not always keep to that either. On the sample's calls with Claude Haiku 5.5, agents mostly ended a call as told, with the goodbye in the last words and nothing said. When they passed a caller on, to another experience or to a person, they often said so in a message of their own and gave the tool much the same words, and the customer heard the hand-over twice: about half of the endings of the sample's call tests went that way. Rewording the prompt, the tool and the instructions did not stop it. It is the lesser of two faults, as the alternative was a caller queued without a word. A call test can check for it with `last_words_once`.
 
 An agent can have more tools that hand control back: one for each experience it can transfer its caller to. The flow then sends the caller to the flow of that experience, which runs this same sequence from its start with its own language row, voice and agent. See [Passing callers to other experiences](#passing-callers-to-other-experiences).
 
@@ -436,7 +440,12 @@ Connect asks four things of a hand-off, and each one fails in its own way when i
 
 All of this belongs to the experience that hands over. A version does not change once it is published, so when you change an experience that callers are handed to, deploy the stack of the experience that hands over as well: it publishes a new version of the changed agent and names that one.
 
-When the other agent is done it gives the conversation back with its `Complete` tool. The last words it gave that tool have not been said to anyone: only a flow says them, and the conversation went back to the agent that handed over, not to the flow. So tell that agent, in its instructions, to end the call when a conversation comes back to it: to use `Complete` and give it a goodbye, which the flow then says. The sample has no hand-offs, so this is how the pieces fit, not something its call tests cover.
+When the other agent is done it gives the conversation back with its `Complete` tool, and the agent that handed over ends the call. What that agent should do then depends on who says the other agent's last words (see [How a contact flows through the components](#how-a-contact-flows-through-the-components)):
+
+- The other agent says them itself, as the sample's agents do. The goodbye has been said, and anything more is a second one. Write the prompt of the agent that handed over with `voice_agent_prompt(..., message_prefill=False)`, pass `flow_says_last_words=False` to its `Experience`, and tell it in its instructions to end the call with `Complete` without saying anything.
+- The other agent gives them to its tool, as an agent on a model without the opening does. Nobody has said them: only a flow says them, and the conversation went back to an agent, not to a flow. Tell the agent that handed over to end the call with `Complete` and a goodbye.
+
+The sample has no hand-offs, so this is how the pieces fit, not something its call tests cover.
 
 Connect's limits apply: an agent can hand over to five others, and an agent that is handed a conversation cannot hand it on. The construct refuses both at synth time. The Connect documentation asks for an instance on the Connect Customer tier for hand-offs between AI agents.
 
@@ -659,6 +668,7 @@ orders = Experience(
 | `fallback_country_code` | no | The language row used when the caller's country has none, instead of the pattern's fallback |
 | `flow_template` | no | Your own contact flow template instead of the agentic voice flow |
 | `session_data` | no | `{{$.Custom.<name>}}` prompt variables and the flow values they take. Defaults to the caller's language and number. A value such as `"$.Customer.FirstName"` is a field of the caller's customer profile; a variable without a value reads `(none)`. See [Knowing who is calling](#knowing-who-is-calling-customer-profiles) |
+| `flow_says_last_words` | no | Whether the tools that end the agent's part of a call take its last words to the customer, for the flow to say. By default they do when the agent's saved prompt does not end with the opening of a spoken message; `False` turns it off for an agent that is meant to end a call in silence |
 
 It exposes `agent`, `agent_version`, `security_profile`, `data_table` and `contact_flow`.
 
@@ -666,15 +676,15 @@ The agent, its prompt, its security profile and its tool gateways have names tha
 
 An experience cannot be renamed once it is deployed: the name of a tool gateway cannot be changed, so the update fails. Destroy the experience's stack and deploy it again under the new name.
 
-`voice_agent_prompt` writes the sections every voice agent needs (tool list, session variables, how to wrap what is spoken, an acknowledgment before each tool call, that the last words go to the tool that ends the conversation, which language to speak), so you only state the agent's role and its instructions. Pass `follow_caller_language=[...]` with the languages of a multilingual voice to make the agent follow the caller when they switch language. Pass `introduction=...` for an agent that other agents hand conversations to, so that it says who it is when it takes over (see [Passing callers to other experiences](#passing-callers-to-other-experiences)).
+`voice_agent_prompt` writes the sections every voice agent needs (tool list, session variables, how to wrap what is spoken, an acknowledgment before each tool call, what its last words are before a tool that ends the conversation, which language to speak), so you only state the agent's role and its instructions. Pass `follow_caller_language=[...]` with the languages of a multilingual voice to make the agent follow the caller when they switch language. Pass `introduction=...` for an agent that other agents hand conversations to, so that it says who it is when it takes over (see [Passing callers to other experiences](#passing-callers-to-other-experiences)).
 
-The prompt it writes ends with the opening of a spoken message, as the prompt templates of Connect do, so every reply of the agent starts with something said. Pass `message_prefill=False` to leave that out for an agent that must sometimes use a tool without a word.
-
-A prompt you write by hand has to tell the agent the same about its last words as `voice_agent_prompt` does: they go to the tool, and are not said in a message as well. Otherwise the caller hears them twice, once from the agent and once from the flow. The two prompts of the sample that are written by hand (`assets/customer_support/prompt.yaml`, `assets/technician_visit/prompt.yaml`) have that paragraph.
+The prompt it writes ends with the opening of a spoken message, as the prompt templates of Connect do, so every reply of the agent starts with something said: before each tool, and as the agent ends its part of a call. Pass `message_prefill=False` to leave that out for an agent that must sometimes use a tool without a word.
 
 Some models do not accept a prompt that ends that way: Connect refuses to save it ("Assistant prefill messages are not supported for the selected model") and the deployment fails. For Claude Sonnet 4.6 and every later Claude model, and for the gpt-oss models, `Experience` leaves that ending out by itself, whether the prompt was written by `voice_agent_prompt` or by hand. [The Connect guide](https://docs.aws.amazon.com/connect/latest/adminguide/create-ai-prompts.html#remove-assistant-message-prefill) names Claude Sonnet 4.6 and gpt-oss; Claude Haiku 5.5 was refused in a deployment of this sample, and the later Claude models are taken to be the same. For any other model that refuses it, pass `message_prefill=False`.
 
-The sample's agents run on Claude Haiku 5.5 (`AGENT_MODEL_ID` in `stacks/common.py`), and `model_id` is set per `Experience`, so one experience can run on another model. If you write a prompt of your own for Claude Haiku 5.5 or Sonnet 5.5, do not ask the model to write out its reasoning in tags such as `<thinking>`: those models decline, and the agent answers with an error ([Connect guide](https://docs.aws.amazon.com/connect/latest/adminguide/create-ai-prompts.html#remove-reasoning-instructions)). The prompts of the sample and the ones `voice_agent_prompt` writes do not.
+An agent whose saved prompt does not end that way can end its part of a call without a word. So for such an agent `Experience` does three more things, by itself: the tools that end the agent's part take its last words (`last_words`), the flow says them, and the paragraph of the prompt that begins "Last words:" tells the agent to give them to the tool, where it told the agent to say them. That paragraph is in every prompt `voice_agent_prompt` writes and in the two prompts of the sample that are written by hand (`assets/customer_support/prompt.yaml`, `assets/technician_visit/prompt.yaml`). Copy it into a prompt of your own word for word and it is rewritten the same way; without it, such an agent learns of its last words from the tool alone. `experience.flow_says_last_words` says which kind of agent an experience has, and `flow_says_last_words=False` turns it off for an agent that is meant to end a call in silence.
+
+The sample's agents run on Claude Haiku 4.5 (`AGENT_MODEL_ID` in `stacks/common.py`), and `model_id` is set per `Experience`, so one experience can run on another model. The sample ran on Claude Haiku 5.5 before, with its last words said by the flow. Its agents then used a tool without a word now and then, and said a hand-over twice about as often as once (see [How a contact flows through the components](#how-a-contact-flows-through-the-components)); with a prompt that opens a spoken message neither can happen. If you write a prompt of your own for Claude Haiku 5.5 or Sonnet 5.5, do not ask the model to write out its reasoning in tags such as `<thinking>`: those models decline, and the agent answers with an error ([Connect guide](https://docs.aws.amazon.com/connect/latest/adminguide/create-ai-prompts.html#remove-reasoning-instructions)). The prompts of the sample and the ones `voice_agent_prompt` writes do not.
 
 ### `KnowledgeBase` and `OutboundCaller`
 
@@ -709,7 +719,7 @@ Experience(
     self, "Support",
     pattern=pattern,
     prompt=Path("assets/support_prompt.yaml").read_text(),
-    model_id="us.anthropic.claude-haiku-5-5",
+    model_id="us.anthropic.claude-haiku-4-5-20251001-v1:0",
     knowledge_base=KnowledgeBase(self, "Articles", pattern=pattern, bucket=my_kb_bucket),
     languages=DEFAULT_LANG_DEFINITION,
     time_zone="America/New_York",
@@ -751,7 +761,7 @@ Each experience stack:
 
 - Python 3.10 or later for the CDK app (the Lambda functions run on Python 3.14)
 - AWS CDK v2 (v2.244.0 or later)
-- An AWS account with Connect enabled in `us-east-1` and Bedrock model access to `us.anthropic.claude-haiku-5-5` (or whichever model ID you configure on the agents)
+- An AWS account with Connect enabled in `us-east-1` and Bedrock model access to `us.anthropic.claude-haiku-4-5-20251001-v1:0` (or whichever model ID you configure on the agents)
 - The `AWSServiceRoleForAmazonConnect_*` and `AWSServiceRoleForAmazonQConnect` service-linked roles, which Connect creates on demand.
 
 ## Deploy

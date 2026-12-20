@@ -78,7 +78,7 @@ from .data_tables import create_language_table
 from .instance import deployment_id
 from .knowledge_base import KnowledgeBase
 from .mcp_tools import register_lambda_tool
-from .prompts import HANDOVER_TAG, accepts_message_prefill, without_message_prefill
+from .prompts import HANDOVER_TAG, accepts_message_prefill, opens_a_message, with_last_words_given, without_message_prefill
 from .props import ConnectPatternProps
 from .voice import (
     FALLBACK_VOICE_PROVIDER,
@@ -175,6 +175,7 @@ class Experience(Construct):
             fallback_country_code: Optional[str] = None,
             flow_template: Optional[str] = None,
             session_data: Optional[Mapping[str, str]] = None,
+            flow_says_last_words: Optional[bool] = None,
     ):
         """
         :param pattern: the ``ConnectPattern`` this experience belongs to.
@@ -197,7 +198,11 @@ class Experience(Construct):
             ends with the opening of a spoken message, which is how the
             prompt templates of Connect and ``voice_agent_prompt`` end. For
             those the experience leaves that ending out of the prompt
-            (``connect_pattern.prompts.accepts_message_prefill``).
+            (``connect_pattern.prompts.accepts_message_prefill``). An agent
+            whose prompt does not end that way can end its part of a call
+            without a word, so its tools take its last words to the customer
+            and its flow says them (``flow_says_last_words``; see
+            ``connect_pattern.prompts.with_last_words_given``).
         :param tools: Lambda functions the agent can call as MCP tools.
         :param knowledge_base: documents the agent can search.
         :param phone_number: a phone number this experience answers. A number
@@ -229,14 +234,42 @@ class Experience(Construct):
             Profiles by their number, and a value such as
             ``"$.Customer.FirstName"`` is that field of the profile it found.
             A variable the flow has no value for reads ``(none)``.
+        :param flow_says_last_words: whether the tools that end the agent's
+            part of a call take the agent's last words to the customer, for
+            the flow to say. By default they do when the agent can end its
+            part without a word: when its prompt, as it is saved, does not
+            end with the opening of a spoken message. Pass ``False`` for
+            such an agent when it is meant to end a call in silence: an
+            agent that only ends the calls another agent hands back to it,
+            after that agent's goodbye, is the case.
         """
         super().__init__(scope, construct_id)
 
         self.name = name or construct_id
         self.pattern = pattern
+        # An agent whose prompt ends with the opening of a spoken message
+        # says something in every reply, so also in the one in which it ends
+        # its part of the call: its last words to the customer are its own to
+        # say. A model that refuses that opening can end its part without a
+        # word, and so can an agent whose prompt was written without it. The
+        # last words of such an agent are something its tools take, and the
+        # flow says them.
+        speaks_in_every_reply = accepts_message_prefill(model_id) and opens_a_message(prompt)
+
+        if flow_says_last_words and speaks_in_every_reply:
+            raise ValueError(
+                f"Experience '{self.name}': the prompt of its agent ends with the opening of a spoken message, so the "
+                "agent says its last words itself, and the flow would say them a second time. Leave "
+                "flow_says_last_words out, or write the prompt without that ending (message_prefill=False)."
+            )
+
+        self.flow_says_last_words = not speaks_in_every_reply if flow_says_last_words is None else flow_says_last_words
         # What is saved as the agent's prompt. A prompt that ends with the
         # opening of a message is not saved for a model that refuses one.
-        self.prompt = prompt = prompt if accepts_message_prefill(model_id) else without_message_prefill(prompt)
+        self.prompt = prompt = without_message_prefill(prompt) if not speaks_in_every_reply else prompt
+
+        if self.flow_says_last_words:
+            self.prompt = prompt = with_last_words_given(prompt)
         self.handoffs = tuple(handoffs)
         self.transfers = tuple(transfers)
         self.known_callers = known_callers
@@ -309,6 +342,7 @@ class Experience(Construct):
             transfers=[(transfer.experience.name, transfer.when) for transfer in self.transfers],
             # What its tool asks for when it passes a caller to a person.
             escalation_summary=pattern.escalation_summary,
+            flow_says_last_words=self.flow_says_last_words,
         )
 
         self.security_profile, profile_binding = create_agent_security_profile(
@@ -537,7 +571,8 @@ class Experience(Construct):
         ``transfers`` (see ``contact_flows.add_transfers``). So is the branch
         that hands the callers the experience knows to another one
         (``contact_flows.add_known_callers``), the block that says the
-        agent's last words (``contact_flows.say_last_words``), the blocks that write down how
+        last words of an agent that does not say them itself
+        (``contact_flows.say_last_words``), the blocks that write down how
         a call ended (``contact_flows.add_call_memory``) and the ones that
         keep what the agent said of a call it passes to a person
         (``contact_flows.add_escalation_summary``).
@@ -598,9 +633,11 @@ class Experience(Construct):
 
         content = render_flow_template(template, values)
         of_the_template = block_names(content)
-        # Whichever tool the agent gives the call back with, the flow first
-        # says the last words the agent gave that tool.
-        content = say_last_words(content)
+        # For an agent that can end its part of the call without a word:
+        # whichever tool it gives the call back with, the flow first says the
+        # last words the agent gave that tool.
+        if self.flow_says_last_words:
+            content = say_last_words(content)
 
         if self.transfers:
             content = add_transfers(content, [
