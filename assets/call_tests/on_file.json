@@ -1,0 +1,46 @@
+{
+  "name": "A customer asks customer support what is on file about them",
+  "starts_at": "CustomerSupport",
+  "caller": "+34600000005",
+  "before": [
+    "python scripts/forget_customer.py {caller} --delete-profile --region {region} --instance {instance}",
+    "python scripts/sign_up_customer.py {caller} --first-name Elena --last-name Navarro --region {region} --instance {instance}"
+  ],
+  "after": [
+    "python scripts/forget_customer.py {caller} --dry-run --region {region} --instance {instance}"
+  ],
+  "customer": {
+    "language": "es-ES",
+    "voice": "Lucia"
+  },
+  "goal": "Eres Elena Navarro, clienta. Quieres comprobar a nombre de quién está tu cuenta: lo preguntas cuando te pregunten en qué pueden ayudarte. Cuando te lo digan no necesitas nada más: lo dices y esperas a que se despidan de ti.",
+  "opens_with": "Hola, quería comprobar a nombre de quién está mi cuenta.",
+  "max_turns": 10,
+  "expect": {
+    "answered_by": [
+      "CustomerSupport"
+    ],
+    "uses": [
+      "Complete"
+    ],
+    "never_uses": [
+      "Escalate"
+    ],
+    "speaks_before": [
+      "Complete"
+    ],
+    "says": [
+      "Navarro"
+    ],
+    "records": {
+      "CustomerSupport": "Elena Navarro"
+    },
+    "given": {
+      "CustomerSupport": {
+        "transferred": "(none)"
+      }
+    },
+    "ended_by": "agent",
+    "queued": false
+  }
+}

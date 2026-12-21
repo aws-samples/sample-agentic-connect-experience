@@ -617,6 +617,58 @@ def add_known_callers(content: str, name: str, flow_arn: str, field: str) -> str
     return json.dumps(flow, indent=2, ensure_ascii=False)
 
 
+# The block with which a flow puts the customer it found on its contact.
+CUSTOMER_BLOCK = "Set customer"
+
+
+def put_customer_on_contact(content: str, required: bool = False) -> str:
+    """Make a rendered flow put the customer on its contact: once its look-up
+    has found the caller's customer profile, the flow sets that profile as
+    the customer of the contact.
+
+    Connect reads what it has on record about a customer for the contact's
+    customer: the business context of an AI agent is the case (see
+    ``agents.py``). The look-up itself finds the profile and does not put it
+    on the contact (seen on calls), so an agent would be given nothing.
+
+    The block comes straight after the look-up, on the branch on which one
+    profile was found, so before the flow connects its agent. A caller with
+    no profile, or with several, does not reach it. A block that fails does
+    not stop the call: the flow goes on as if it were not there.
+
+    A flow that does not look its caller up is left as it is, unless the
+    customer is ``required`` on the contact.
+    """
+    flow = json.loads(content)
+    look_ups = [action for action in flow["Actions"] if action["Type"] == "GetCustomerProfile"]
+
+    if not look_ups and not required:
+        return content
+
+    if len(look_ups) != 1:
+        raise ValueError(
+            f"A flow that puts the customer on its contact needs one block that looks the caller up in "
+            f"Customer Profiles; the contact flow template has {len(look_ups)}."
+        )
+
+    (look_up,) = look_ups
+    then = look_up["Transitions"]["NextAction"]
+    look_up["Transitions"]["NextAction"] = CUSTOMER_BLOCK
+
+    flow["Actions"].append({
+        "Parameters": {"CustomerId": PROFILE_ID},
+        "Identifier": CUSTOMER_BLOCK,
+        "Type": "UpdateContactData",
+        "Transitions": {"NextAction": then, "Errors": [{"NextAction": then, "ErrorType": "NoMatchingError"}]},
+    })
+
+    metadata = flow.setdefault("Metadata", {}).setdefault("ActionMetadata", {})
+    place = metadata.get(look_up["Identifier"], {}).get("position", {"x": 0, "y": 0})
+    metadata[CUSTOMER_BLOCK] = {"position": {"x": place["x"] + 140, "y": place["y"] - 210}, "isFriendlyName": True}
+
+    return json.dumps(flow, indent=2, ensure_ascii=False)
+
+
 def content_fingerprint(stack: Stack, content: str) -> str:
     """Short hash of a flow's content, the same on every synth.
 

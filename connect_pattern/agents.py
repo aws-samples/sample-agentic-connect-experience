@@ -25,8 +25,23 @@ asks four things of a hand-off, each of which it refuses or fails without:
   ("could not obtain an authorization token for the AI agent" otherwise);
 - the security profiles of the agent that hands over allow the tools the
   other agent uses ("Tool is not allowed" otherwise).
+
+An agent can also be given business context: what Connect reads from its own
+records for the agent before the model is asked anything, such as the
+customer profile of the contact. Three things have to be in place, and
+without any one of them the agent is given nothing, without an error:
+
+- the agent's configuration names the source. CloudFormation cannot write
+  that part of it, and takes it away with every update of the agent, so a
+  custom resource writes it and writes it again (``set_business_context``);
+- the agent's security profile allows it to view that source;
+- the contact has the customer on it, which the contact flow sees to
+  (``contact_flows.put_customer_on_contact``).
+
+The prompt then says where the records go (``prompts.voice_agent_prompt``).
 """
 
+import json
 import re
 from typing import List, Optional, Sequence, Tuple
 
@@ -57,6 +72,13 @@ _LAST_SAVED = ":$LATEST"
 
 # How many agents one agent can hand a conversation to (a Connect quota).
 MAX_HANDOFFS = 5
+
+# What lets an agent use what its assistant has: the knowledge base search,
+# for one. Every agent's security profile has it.
+ASSISTANT_PERMISSION = "Wisdom.View"
+
+# What the function that writes an agent's business context may do.
+CONTEXT_SETTER_ACTIONS = ["wisdom:GetAIAgent", "wisdom:UpdateAIAgent"]
 
 # The two tools that end the agent's turn loop and give control back to the
 # contact flow. The flow reads which one was used from the Lex session
@@ -330,6 +352,7 @@ def create_agent_security_profile(
         mcp_tools: List[RegisteredMcpTool],
         name: str,
         name_suffix: str = "",
+        permissions: Sequence[str] = (),
 ) -> Tuple[connect.CfnSecurityProfile, cr.AwsCustomResource]:
     """Create a security profile that allows the knowledge base search and the
     agent's MCP tools, and attach it to the agent. Returns the profile and
@@ -339,6 +362,10 @@ def create_agent_security_profile(
     profile is called ``<name>SP<name_suffix>``; profile names have to be
     unique within the instance.
 
+    ``permissions`` are what else the agent may do, by the names the Connect
+    API has for security profile permissions: what lets it view the sources
+    of its business context, for one (``"CustomerProfiles.View"``).
+
     The profile is attached to the agent's ARN without a qualifier. Connect
     does not find a profile attached to ``…:$LATEST`` or to a version when
     the agent calls a tool, and the call fails with "Target entity not found".
@@ -347,7 +374,7 @@ def create_agent_security_profile(
         scope, f"{name}SecurityProfile",
         instance_arn=instance.attr_arn,
         security_profile_name=f"{name}SP{name_suffix}",
-        permissions=["Wisdom.View"],
+        permissions=[ASSISTANT_PERMISSION, *sorted(set(permissions) - {ASSISTANT_PERMISSION})],
         applications=[
             connect.CfnSecurityProfile.ApplicationProperty(
                 application_permissions=[tool.tool_name],
@@ -425,6 +452,80 @@ def create_agent_security_profile(
     association.node.add_dependency(security_profile)
 
     return security_profile, association
+
+
+# --- Business context: what Connect reads for the agent from its own records ---
+
+def create_context_setter(scope: Construct, assistant: wisdom.CfnAssistant) -> cr.Provider:
+    """Provider of the custom resource that writes the business context of
+    an AI agent into its configuration, which CloudFormation cannot do."""
+    function = _lambda.Function(
+        scope, "ContextSetterFn",
+        runtime=LAMBDA_RUNTIME,
+        architecture=_lambda.Architecture.ARM_64,
+        handler="index.handler",
+        code=_lambda.Code.from_asset(str(ASSETS_PATH / "func_set_agent_context")),
+        timeout=Duration.minutes(1),
+    )
+
+    # It reads an agent as it is saved and saves it again: the agents of
+    # this assistant, and the assistant they belong to.
+    function.add_to_role_policy(iam.PolicyStatement(
+        actions=CONTEXT_SETTER_ACTIONS,
+        resources=[
+            assistant.attr_assistant_arn,
+            Stack.of(scope).format_arn(
+                service="wisdom",
+                resource="ai-agent",
+                resource_name=f"{assistant.attr_assistant_id}/*",
+            ),
+        ],
+    ))
+
+    return cr.Provider(scope, "ContextSetter", on_event_handler=function)
+
+
+def set_business_context(
+        scope: Construct,
+        construct_id: str,
+        setter: cr.Provider,
+        assistant: wisdom.CfnAssistant,
+        agent: wisdom.CfnAIAgent,
+        *,
+        entries: Sequence[dict],
+        fingerprint: str,
+) -> CustomResource:
+    """Write ``entries`` into the configuration of ``agent`` as its business
+    context: each is one source, as the Connect API takes it (see
+    ``experience.BusinessContext.entry``).
+
+    Whatever updates the agent without naming its context takes the context
+    away, and CloudFormation does so whenever the agent changes. So the
+    context is written again then: ``fingerprint`` is anything that changes
+    when what the template says of the agent does, and the time at which
+    the agent was last saved through CloudFormation changes when anything
+    the template refers to has.
+    """
+    resource = CustomResource(
+        scope, construct_id,
+        service_token=setter.service_token,
+        resource_type="Custom::AgentBusinessContext",
+        properties={
+            "AssistantId": assistant.attr_assistant_id,
+            "AgentId": agent.attr_ai_agent_id,
+            # As text: CloudFormation hands a number over as text, and Connect
+            # does not take a text where the configuration has a number.
+            "Context": json.dumps({"entries": list(entries)}, sort_keys=True),
+            "Fingerprint": fingerprint,
+            "AgentSaved": agent.attr_modified_time_seconds,
+        },
+    )
+
+    # The function, with its permissions, before the agent is read.
+    resource.node.add_dependency(setter.on_event_handler)
+    resource.node.add_dependency(agent)
+
+    return resource
 
 
 # --- Hand-offs: one agent passes the conversation to another -------------------

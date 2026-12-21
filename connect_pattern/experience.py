@@ -21,6 +21,9 @@ caller needs, and then:
 An experience can also leave the callers it knows to another experience
 before it says a word (``KnownCallers``).
 
+And its agent can be given what Connect has on record about the customer,
+without a tool and without the flow passing each field (``BusinessContext``).
+
 Nothing here knows what the agent is for. The use case is entirely in what is
 passed in: the prompt, the tools, the documents and the language rows.
 
@@ -31,8 +34,9 @@ stack of its own, which is then deployed and destroyed independently.
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
-from typing import Dict, Mapping, Optional, Sequence
+from typing import ClassVar, Dict, Mapping, Optional, Sequence
 
 from aws_cdk import (
     Annotations,
@@ -51,9 +55,11 @@ from .agents import (
     bind_security_profile,
     create_agent,
     create_agent_security_profile,
+    create_context_setter,
     create_profile_binder,
     publish_for_handoff,
     security_profile_id,
+    set_business_context,
     set_handoffs,
     transfer_tool_name,
 )
@@ -71,6 +77,7 @@ from .contact_flows import (
     check_block_names,
     content_fingerprint,
     profile_fields,
+    put_customer_on_contact,
     render_flow_template,
     say_last_words,
 )
@@ -78,7 +85,14 @@ from .data_tables import create_language_table
 from .instance import deployment_id
 from .knowledge_base import KnowledgeBase
 from .mcp_tools import register_lambda_tool
-from .prompts import HANDOVER_TAG, accepts_message_prefill, opens_a_message, with_last_words_given, without_message_prefill
+from .prompts import (
+    BUSINESS_CONTEXT_VARIABLE,
+    HANDOVER_TAG,
+    accepts_message_prefill,
+    opens_a_message,
+    with_last_words_given,
+    without_message_prefill,
+)
 from .props import ConnectPatternProps
 from .voice import (
     FALLBACK_VOICE_PROVIDER,
@@ -153,6 +167,82 @@ class KnownCallers:
     field: str = "AccountNumber"
 
 
+# Business context a prompt names: {{$.SessionContext.<key>}}.
+_CONTEXT_VARIABLE = re.compile(r"\{\{\$\.SessionContext\.([A-Za-z0-9_]+)\}\}")
+
+
+@dataclass(frozen=True)
+class BusinessContext:
+    """What Connect has on record about the customer, given to the agent of
+    an experience in every conversation.
+
+    Connect reads the records itself, before the model is asked anything,
+    and puts them into the agent's prompt where the prompt names them. The
+    agent does not use a tool for it, and the flow does not pass each field.
+    The records are those of the customer profile the flow found for the
+    caller's number: the name, the phone number, the account number and the
+    attributes of the profile. A caller without a profile has none, and the
+    agent answers all the same.
+
+    ``key`` is the name the records go by in the prompt:
+    ``{{$.SessionContext.<key>}}``. ``voice_agent_prompt`` writes the section
+    for it (``business_context=["customer"]``); a prompt written by hand
+    names the variable itself, once.
+
+    The records are read before each turn of the agent, so the agent sees
+    what changed during the call. With ``every_turn=False`` they are read
+    once, when the conversation starts, and stay as they were then.
+
+    ``most_characters`` is how much of the records the agent is given at
+    most. Connect gives up to 100,000 characters when it is not said.
+
+    The customer profile is the one source the pattern knows. Connect has
+    others (cases, the email or the task of a contact), each of which needs
+    more than this to be in place.
+    """
+
+    key: str = "customer"
+    every_turn: bool = True
+    most_characters: Optional[int] = None
+
+    # What Connect calls the source, and what lets an agent view it: a
+    # permission of the agent's security profile, by its name in the API.
+    SOURCE: ClassVar[str] = "CUSTOMER_PROFILE"
+    PERMISSION: ClassVar[str] = "CustomerProfiles.View"
+    # As many characters as Connect takes for one source.
+    MOST_CHARACTERS: ClassVar[int] = 150000
+
+    def __post_init__(self):
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", self.key):
+            raise ValueError(f"The key of business context is 1 to 64 letters, digits and underscores: '{self.key}' is not.")
+
+        # A number, and not True: Connect takes neither text nor a truth value here.
+        if self.most_characters is not None and (
+                type(self.most_characters) is not int or not 1 <= self.most_characters <= self.MOST_CHARACTERS):
+            raise ValueError(f"most_characters is a number between 1 and {self.MOST_CHARACTERS}: {self.most_characters!r} is not.")
+
+    @property
+    def variable(self) -> str:
+        """How a prompt names the records."""
+        return BUSINESS_CONTEXT_VARIABLE.format(key=self.key)
+
+    @property
+    def entry(self) -> dict:
+        """The source as the configuration of an agent has it in the Connect API."""
+        request = {"dataRequestType": self.SOURCE}
+
+        if self.most_characters is not None:
+            request["maxSingleContextCharacters"] = self.most_characters
+
+        return {
+            "destinationConfiguration": {"destinationType": "CONTEXT_DATA", "destination": {"contextData": {"key": self.key}}},
+            "dataConfiguration": {
+                "contextFulfillmentTiming": "BEFORE_EACH_TURN" if self.every_turn else "SESSION_INITIALIZATION",
+                "contextFulfillmentConfiguration": {"dataRequestFulfillmentConfiguration": request},
+            },
+        }
+
+
 class Experience(Construct):
     def __init__(
             self,
@@ -176,6 +266,7 @@ class Experience(Construct):
             flow_template: Optional[str] = None,
             session_data: Optional[Mapping[str, str]] = None,
             flow_says_last_words: Optional[bool] = None,
+            context: Sequence[BusinessContext] = (),
     ):
         """
         :param pattern: the ``ConnectPattern`` this experience belongs to.
@@ -242,6 +333,14 @@ class Experience(Construct):
             such an agent when it is meant to end a call in silence: an
             agent that only ends the calls another agent hands back to it,
             after that agent's goodbye, is the case.
+        :param context: what Connect has on record about the customer, for
+            the agent to be given in every conversation:
+            ``[BusinessContext()]``. The prompt names it once, where the
+            records go (``voice_agent_prompt(business_context=["customer"])``).
+            The experience sees to the rest: the agent's configuration names
+            the source, its security profile lets it view the source, and the
+            flow puts the customer on the contact. An agent without context
+            is given none, whatever its prompt names.
         """
         super().__init__(scope, construct_id)
 
@@ -273,8 +372,10 @@ class Experience(Construct):
         self.handoffs = tuple(handoffs)
         self.transfers = tuple(transfers)
         self.known_callers = known_callers
+        self.context = tuple(context)
         self.country_codes = tuple(sorted(languages))
 
+        self._check_context()
         self._check_handoffs()
         self._warn_about_unannounced_handoffs()
         self._check_transfers()
@@ -349,6 +450,8 @@ class Experience(Construct):
             self, pattern.instance, self.agent, mcp_tools,
             name=f"{self.name}Agent",
             name_suffix=name_suffix,
+            # An agent is only given the records it may view.
+            permissions=[context.PERMISSION for context in self.context],
         )
 
         # Changes when the agent does: its prompt, its model, its tools.
@@ -363,6 +466,21 @@ class Experience(Construct):
 
         if self.handoffs:
             self._hand_callers_over(after=profile_binding)
+
+        self.business_context = None
+
+        if self.context:
+            self.business_context = set_business_context(
+                self, "BusinessContext", create_context_setter(self, pattern.assistant), pattern.assistant, self.agent,
+                entries=[context.entry for context in self.context],
+                # Whatever CloudFormation saves the agent for takes its context
+                # away: what this agent is made of, and whom it hands callers to.
+                fingerprint=hashlib.sha256(json.dumps(
+                    [self.fingerprint, [[handoff.experience.fingerprint, handoff.when] for handoff in self.handoffs]],
+                ).encode()).hexdigest()[:8],
+            )
+            # Once the agent is whole: its security profile is on it.
+            self.business_context.node.add_dependency(profile_binding)
 
         self.contact_flow = self._create_contact_flow(
             template=flow_template,
@@ -388,6 +506,36 @@ class Experience(Construct):
                 self.contact_flow.attr_contact_flow_arn,
         ):
             Stack.of(self).export_value(value)
+
+    def _check_context(self) -> None:
+        """An agent is given its records where its prompt names them, and
+        nothing where the prompt names records it does not have."""
+        if len(self.context) > 1:
+            raise ValueError(
+                f"Experience '{self.name}' has {len(self.context)} sources of business context. An agent takes "
+                "each source once, and the customer profile is the one source the pattern knows."
+            )
+
+        keys = {context.key for context in self.context}
+        named = _CONTEXT_VARIABLE.findall(self.prompt)
+
+        for context in self.context:
+            if named.count(context.key) != 1:
+                raise ValueError(
+                    f"Experience '{self.name}' is given business context under the key '{context.key}', and its prompt "
+                    f"names {context.variable} {named.count(context.key)} times. Connect puts the records where the "
+                    f"prompt names them, once: write the prompt with voice_agent_prompt(business_context=[\"{context.key}\"]), "
+                    "or name the variable once in a prompt written by hand."
+                )
+
+        unknown = sorted(set(named) - keys)
+
+        if unknown:
+            raise ValueError(
+                f"The prompt of experience '{self.name}' names business context the experience does not have "
+                f"({', '.join(unknown)}): the agent would read nothing there. Give the experience "
+                "context=[BusinessContext(key=...)], or take the variable out of the prompt."
+            )
 
     def _check_handoffs(self) -> None:
         """What Connect refuses, said before anything is deployed."""
@@ -656,6 +804,10 @@ class Experience(Construct):
                 self.known_callers.experience.contact_flow.attr_contact_flow_arn,
                 self.known_callers.field,
             )
+
+        # Straight after the look-up, for the callers it finds a profile for:
+        # also the ones a flow then hands to another experience.
+        content = put_customer_on_contact(content, required=bool(self.context))
 
         if pattern.call_memory:
             content = add_call_memory(

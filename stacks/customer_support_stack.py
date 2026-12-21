@@ -1,4 +1,11 @@
-"""Customer support: answers questions from the support articles.
+"""Customer support: answers questions from the support articles, and tells
+customers what is on file about them.
+
+Its agent is the one of the sample that is given business context: before
+every answer, Connect reads the customer profile of the caller and puts it
+into the agent's prompt, where the prompt names it. That is all it takes for
+the agent to know the customer's name, their account number and their last
+call: no tool, and nothing the flow passes field by field.
 
 Callers reach it through the front door, which answers the customers and
 hands them over. The outbound caller of the shared stack reaches it too:
@@ -8,7 +15,7 @@ hands them over. The outbound caller of the shared stack reaches it too:
 from aws_cdk import Stack
 from constructs import Construct
 
-from connect_pattern import Experience
+from connect_pattern import BusinessContext, Experience
 
 from .common import AGENT_MODEL_ID, ASSETS_PATH, SESSION_DATA, TIME_ZONE, read_json
 from .shared_stack import SharedStack
@@ -29,4 +36,7 @@ class CustomerSupportStack(Stack):
             languages=read_json(CONTENT_PATH / "languages.json"),
             time_zone=TIME_ZONE,
             session_data=SESSION_DATA,
+            # The customer profile of the caller: the prompt names it as
+            # {{$.SessionContext.customer}}, and rule 10 says what it is for.
+            context=[BusinessContext()],
         )

@@ -5,8 +5,8 @@ import json
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import load_handler
-from test_diagnose_call import AGENT, AGENT_ID, INSTANCE_ID, PROFILE_ID, StandInClient
+from conftest import REPO_ROOT, load_handler
+from test_diagnose_call import AGENT, AGENT_ID, ASSISTANT_ARN, ASSISTANT_ID, INSTANCE_ARN, INSTANCE_ID, PROFILE_ID, StandInClient
 
 SESSION_ARN = "arn:aws:wisdom:us-east-1:111122223333:session/assistant-1/session-1"
 
@@ -1022,3 +1022,356 @@ def test_the_call_ends_the_same_when_it_cannot_be_written_down(memory):
     # Every value of the answer is text: the flow takes a map of strings.
     assert all(isinstance(value, str) for value in answer.values())
     assert module.handler({}, None) == {"remembered": "false", "why": "the agent gave no reason"}
+
+
+# --- The function that writes the business context of an agent --------------------------------
+
+CONTEXT = {"entries": [{
+    "destinationConfiguration": {"destinationType": "CONTEXT_DATA", "destination": {"contextData": {"key": "customer"}}},
+    "dataConfiguration": {
+        "contextFulfillmentTiming": "BEFORE_EACH_TURN",
+        "contextFulfillmentConfiguration": {
+            "dataRequestFulfillmentConfiguration": {"dataRequestType": "CUSTOMER_PROFILE", "maxSingleContextCharacters": 5000}},
+    },
+}]}
+CONTEXT_ID = f"{ASSISTANT_ID}/{AGENT_ID}/context"
+AGENT_PATH = f"/assistants/{ASSISTANT_ID}/aiagents/{AGENT_ID}"
+
+
+class SavedAgent:
+    """An agent as Connect keeps it and sends it: JSON, with what Connect
+    adds to a tool when it stores one, and with parts that are newer than
+    any SDK. ``refuses`` are the errors of the next attempts to save it."""
+
+    def __init__(self, context=None, refuses=(), description=None, gone=False, kind="orchestrationAIAgentConfiguration"):
+        self.refuses, self.gone, self.saved, self.asked = list(refuses), gone, [], []
+        self.agent = {
+            "assistantId": ASSISTANT_ID, "assistantArn": ASSISTANT_ARN, "aiAgentId": AGENT_ID, "aiAgentArn": f"{AGENT}:$LATEST",
+            "name": "OrdersAgent-0a1b2c3d", "type": "ORCHESTRATION", "visibilityStatus": "PUBLISHED", "status": "ACTIVE",
+            "modifiedTime": 1797808343.512,
+            "configuration": {kind: {
+                "orchestrationAIPromptId": "99999999-9999-9999-9999-999999999999:$LATEST", "connectInstanceArn": INSTANCE_ARN,
+                "toolConfigurations": [
+                    {"toolName": "Complete", "toolType": "RETURN_TO_CONTROL", "inputSchema": {"type": "object"}},
+                    {"toolName": "PLACE_ORDER", "toolType": "MODEL_CONTEXT_PROTOCOL", "toolId": "gateway_orders__PLACE_ORDER",
+                     "title": "Place order", "description": "Places the order.", "inputSchema": {"type": "object"},
+                     "somethingOfNextYear": {"enabled": True}},
+                ],
+                # What an SDK of today does not know: whom the agent hands callers to, and whatever comes after.
+                "multiAgentConfigurations": [{"handoffAgentConfiguration": {"agentTarget": {"aiAgentId": "other:1"}}}],
+                "aPartThatIsNewerThanAnySdk": {"limit": 3},
+            }},
+        }
+
+        if kind != "orchestrationAIAgentConfiguration":
+            self.agent["configuration"] = {kind: {"answerGenerationAIPromptId": "99999999-9999-9999-9999-999999999999:$LATEST"}}
+        elif context:
+            self.agent["configuration"][kind]["contextConfiguration"] = context
+
+        if description:
+            self.agent["description"] = description
+
+    @property
+    def context(self):
+        return self.agent["configuration"]["orchestrationAIAgentConfiguration"].get("contextConfiguration")
+
+    def transport(self, module):
+        """In place of the requests the function signs and sends."""
+        def ask(method, path, body=None):
+            self.asked.append((method, path))
+            assert path == AGENT_PATH, "the agent is asked for by its ID, without a qualifier"
+
+            if self.gone:
+                raise module.Refused("ResourceNotFoundException", "AI Agent does not exist")
+
+            if method == "GET":
+                assert body is None
+
+                return {"aiAgent": json.loads(json.dumps(self.agent)), "versionNumber": 1}
+
+            assert method == "POST" and set(body) <= {"clientToken", "visibilityStatus", "configuration", "description"}
+
+            if self.refuses:
+                raise module.Refused(self.refuses.pop(0), "not now")
+
+            self.saved.append(body)
+            # What an update says is what Connect keeps.
+            self.agent.update(configuration=json.loads(json.dumps(body["configuration"])), visibilityStatus=body["visibilityStatus"])
+
+            return {"aiAgent": json.loads(json.dumps(self.agent))}
+
+        return ask
+
+
+def _setter(monkeypatch, **state):
+    module = load_handler("connect_pattern/assets/func_set_agent_context/index.py")
+    agent = SavedAgent(**state)
+    monkeypatch.setattr(module, "transport", agent.transport(module))
+    monkeypatch.setattr(module, "SECONDS_BETWEEN_ATTEMPTS", 0)
+
+    return module, agent
+
+
+def _context_event(request_type="Create", agent=AGENT_ID, context=CONTEXT, physical_id=None):
+    # As CloudFormation hands the properties over: every value is text.
+    properties = {"ServiceToken": "arn:function", "AssistantId": ASSISTANT_ID, "AgentId": agent, "Context": json.dumps(context),
+                  "Fingerprint": "0a1b2c3d", "AgentSaved": "1797808343"}
+    event = {"RequestType": request_type, "ResourceProperties": properties}
+
+    if physical_id:
+        event["PhysicalResourceId"] = physical_id
+
+    return event
+
+
+# As CloudFormation gives the ID of an agent, and as it gives its ARN.
+@pytest.mark.parametrize("agent", [AGENT_ID, f"{AGENT_ID}:$LATEST", f"{AGENT}:$LATEST", AGENT])
+@pytest.mark.parametrize("request_type", ["Create", "Update"])
+def test_context_setter_saves_the_agent_with_its_context(monkeypatch, agent, request_type):
+    setter, saved = _setter(monkeypatch)
+    before = json.loads(json.dumps(saved.agent["configuration"]))
+
+    answer = setter.handler(_context_event(request_type, agent, physical_id=CONTEXT_ID if request_type == "Update" else None), None)
+
+    (update,) = saved.saved
+    assert answer == {"PhysicalResourceId": CONTEXT_ID} and saved.asked == [("GET", AGENT_PATH), ("POST", AGENT_PATH)]
+    assert update["visibilityStatus"] == "PUBLISHED" and update["clientToken"] and "description" not in update
+    # The context as the template wrote it, with its number a number again...
+    assert update["configuration"]["orchestrationAIAgentConfiguration"]["contextConfiguration"] == CONTEXT
+    # ...and everything else of the agent as Connect sent it: what it adds to a tool, whom the agent hands callers
+    # to, and the parts that no SDK knows yet. An SDK would have left those out, and the update would have removed them.
+    del update["configuration"]["orchestrationAIAgentConfiguration"]["contextConfiguration"]
+    assert update["configuration"] == before
+    assert update["configuration"]["orchestrationAIAgentConfiguration"]["aPartThatIsNewerThanAnySdk"] == {"limit": 3}
+    assert update["configuration"]["orchestrationAIAgentConfiguration"]["toolConfigurations"][1]["somethingOfNextYear"] == {"enabled": True}
+
+
+def test_context_setter_leaves_an_agent_alone_that_has_its_context(monkeypatch):
+    """The resource runs whenever the agent may have changed: most times it has not lost anything."""
+    setter, saved = _setter(monkeypatch, context=CONTEXT)
+
+    assert setter.handler(_context_event("Update", physical_id=CONTEXT_ID), None) == {"PhysicalResourceId": CONTEXT_ID}
+    assert saved.saved == [] and saved.asked == [("GET", AGENT_PATH)]
+
+
+def test_context_setter_replaces_a_context_that_is_not_the_one_it_was_given(monkeypatch):
+    once = json.loads(json.dumps(CONTEXT))
+    once["entries"][0]["dataConfiguration"]["contextFulfillmentTiming"] = "SESSION_INITIALIZATION"
+    setter, saved = _setter(monkeypatch, context=once, description="Takes orders.")
+
+    setter.handler(_context_event("Update", physical_id=CONTEXT_ID), None)
+
+    (update,) = saved.saved
+    assert saved.context == CONTEXT and update["description"] == "Takes orders."
+
+
+def test_context_setter_takes_the_context_away_when_the_resource_is_deleted(monkeypatch):
+    setter, saved = _setter(monkeypatch, context=CONTEXT)
+    rest = {key: value for key, value in saved.agent["configuration"]["orchestrationAIAgentConfiguration"].items() if key != "contextConfiguration"}
+
+    assert setter.handler(_context_event("Delete", physical_id=CONTEXT_ID), None) == {"PhysicalResourceId": CONTEXT_ID}
+    assert saved.context is None and len(saved.saved) == 1
+    assert saved.agent["configuration"]["orchestrationAIAgentConfiguration"] == rest
+
+    # An agent that has none is not saved again.
+    setter.handler(_context_event("Delete", physical_id=CONTEXT_ID), None)
+    assert len(saved.saved) == 1
+
+
+def test_context_setter_keeps_the_context_when_the_resource_that_is_deleted_was_replaced(monkeypatch):
+    """CloudFormation deletes the old resource after the new one has set
+    the context of the same agent: that context must stay."""
+    setter, saved = _setter(monkeypatch, context=CONTEXT)
+
+    assert setter.handler(_context_event("Delete", physical_id="an-id-of-another-form"), None) == {"PhysicalResourceId": "an-id-of-another-form"}
+    assert saved.context == CONTEXT and saved.asked == []
+
+
+@pytest.mark.parametrize("state", [{"gone": True}, {"context": CONTEXT, "refuses": ["ValidationException"]},
+                                   {"kind": "answerRecommendationAIAgentConfiguration"}])
+def test_context_setter_never_fails_a_deletion(monkeypatch, state):
+    """A failure would leave a deployment that cannot roll back, or a stack that cannot be deleted."""
+    setter, _ = _setter(monkeypatch, **state)
+
+    assert setter.handler(_context_event("Delete", physical_id=CONTEXT_ID), None) == {"PhysicalResourceId": CONTEXT_ID}
+
+
+def test_context_setter_does_not_fail_a_deletion_when_connect_cannot_be_reached(monkeypatch):
+    from botocore.exceptions import EndpointConnectionError
+
+    setter, _ = _setter(monkeypatch, context=CONTEXT)
+
+    def unreachable(method, path, body=None):
+        raise EndpointConnectionError(endpoint_url="https://wisdom.us-east-1.amazonaws.com")
+
+    monkeypatch.setattr(setter, "transport", unreachable)
+
+    assert setter.handler(_context_event("Delete", physical_id=CONTEXT_ID), None) == {"PhysicalResourceId": CONTEXT_ID}
+
+
+@pytest.mark.parametrize("refuses", [["ConflictException"], ["AccessDeniedException", "ThrottlingException"]])
+def test_context_setter_tries_again_when_the_agent_cannot_be_saved_just_now(monkeypatch, refuses):
+    setter, saved = _setter(monkeypatch, refuses=refuses)
+
+    assert setter.handler(_context_event(), None) == {"PhysicalResourceId": CONTEXT_ID}
+    assert saved.context == CONTEXT and len(saved.saved) == 1
+
+
+def test_context_setter_gives_up_on_what_another_try_does_not_mend(monkeypatch):
+    setter, saved = _setter(monkeypatch, refuses=["ValidationException", "ConflictException"])
+
+    with pytest.raises(setter.Refused, match="ValidationException"):
+        setter.handler(_context_event(), None)
+
+    # Not tried again: the second refusal was never asked for.
+    assert saved.refuses == ["ConflictException"] and saved.context is None
+
+    setter, saved = _setter(monkeypatch, refuses=["ConflictException"] * 6)
+
+    with pytest.raises(setter.Refused, match="ConflictException"):
+        setter.handler(_context_event(), None)
+
+    assert saved.refuses == []
+
+
+def test_context_setter_says_so_when_the_agent_is_not_one_that_has_context(monkeypatch):
+    setter, saved = _setter(monkeypatch, kind="answerRecommendationAIAgentConfiguration")
+
+    with pytest.raises(ValueError, match="not an orchestration agent"):
+        setter.handler(_context_event(), None)
+
+    assert saved.saved == []
+
+
+class _Answer:
+    """What the SDK's own way of sending a request gives back."""
+
+    def __init__(self, status_code=200, content=b'{"aiAgent": {"name": "OrdersAgent"}}', headers=None):
+        self.status_code, self.content, self.headers = status_code, content, headers or {}
+
+
+def _signing_setter(monkeypatch, answer=None):
+    """The function with the credentials of a session, and with the network replaced: what it would have sent is kept."""
+    import boto3
+
+    module = load_handler("connect_pattern/assets/func_set_agent_context/index.py")
+    sent = []
+
+    class Network:
+        def __init__(self, timeout=None):
+            self.timeout = timeout
+
+        def send(self, request):
+            sent.append((request, self.timeout))
+
+            return answer or _Answer()
+
+    monkeypatch.setattr(module, "session", boto3.Session(
+        aws_access_key_id="AKIAIOSFODNN7EXAMPLE", aws_secret_access_key="secret", aws_session_token="a-session-token", region_name="eu-west-2"))
+    monkeypatch.setattr(module, "URLLib3Session", Network)
+
+    return module, sent
+
+
+def test_context_setter_signs_its_requests_itself_and_sends_the_json_as_it_is(monkeypatch):
+    """Without the SDK's knowledge of the API: the SDK of Lambda refused a
+    configuration with a context in it ("Unknown parameter", seen in a
+    deployment)."""
+    setter, sent = _signing_setter(monkeypatch)
+    update = {"clientToken": "token-1", "visibilityStatus": "SAVED",
+              "configuration": {"orchestrationAIAgentConfiguration": {"contextConfiguration": CONTEXT, "aPartThatIsNewerThanAnySdk": {"limit": 3}}}}
+
+    assert setter.transport("GET", setter.path_of(ASSISTANT_ID, AGENT_ID)) == {"aiAgent": {"name": "OrdersAgent"}}
+    assert setter.transport("POST", setter.path_of(ASSISTANT_ID, AGENT_ID), update) == {"aiAgent": {"name": "OrdersAgent"}}
+
+    (read, _), (save, timeout) = sent
+    # Where the API of that Region is, as the SDK says.
+    assert read.url == save.url == f"https://wisdom.eu-west-2.amazonaws.com/assistants/{ASSISTANT_ID}/aiagents/{AGENT_ID}"
+    assert (read.method, read.body, save.method) == ("GET", None, "POST") and timeout == setter.SECONDS_TO_ANSWER
+    assert json.loads(save.body) == update
+
+    for request in (read, save):
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        # Signed for the service the API belongs to, with the credentials of the function, session token included.
+        assert headers["authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/")
+        assert "/eu-west-2/wisdom/aws4_request" in headers["authorization"] and "x-amz-security-token" in headers["authorization"]
+        assert headers["x-amz-security-token"] == "a-session-token" and headers["x-amz-date"]
+
+
+def test_context_setter_sends_its_requests_the_way_the_sdk_sends_its_own():
+    """With the SDK's own connections and certificates: the function runs in
+    Lambda and, for a rehearsal, on a computer, and both reach AWS that way."""
+    from botocore.httpsession import URLLib3Session
+
+    setter = load_handler("connect_pattern/assets/func_set_agent_context/index.py")
+
+    assert setter.URLLib3Session is URLLib3Session
+
+
+def test_context_setter_asks_for_what_the_sdk_asks_for(monkeypatch):
+    """The two requests are the ones a current SDK sends for GetAIAgent and
+    UpdateAIAgent: the same method, the same address, the same body."""
+    import botocore.session
+    from urllib.parse import urlsplit
+
+    setter, sent = _signing_setter(monkeypatch)
+    configuration = {"orchestrationAIAgentConfiguration": {"orchestrationAIPromptId": "p:$LATEST", "contextConfiguration": CONTEXT}}
+    setter.transport("GET", setter.path_of(ASSISTANT_ID, AGENT_ID))
+    setter.transport("POST", setter.path_of(ASSISTANT_ID, AGENT_ID), {"clientToken": "t", "visibilityStatus": "SAVED", "configuration": configuration})
+
+    client = botocore.session.get_session().create_client(
+        "qconnect", region_name="eu-west-2", aws_access_key_id="AKIAIOSFODNN7EXAMPLE", aws_secret_access_key="secret")
+    theirs = []
+
+    class Sent(Exception):
+        pass
+
+    def keep(request, **_):
+        theirs.append(request)
+        raise Sent()
+
+    client.meta.events.register("before-send.qconnect", keep)
+
+    for call in (lambda: client.get_ai_agent(assistantId=ASSISTANT_ID, aiAgentId=AGENT_ID),
+                 lambda: client.update_ai_agent(assistantId=ASSISTANT_ID, aiAgentId=AGENT_ID, clientToken="t", visibilityStatus="SAVED",
+                                                configuration=configuration)):
+        with pytest.raises(Sent):
+            call()
+
+    assert len(sent) == len(theirs) == 2
+
+    for (ours, _), sdk in zip(sent, theirs):
+        assert ours.method == sdk.method
+        assert urlsplit(ours.url)[:3] == urlsplit(sdk.url)[:3]
+        assert (json.loads(ours.body) if ours.body else None) == (json.loads(sdk.body) if sdk.body else None)
+
+
+@pytest.mark.parametrize("status, headers, body, code, message", [
+    (403, {"x-amzn-ErrorType": "AccessDeniedException:http://internal.amazon.com/coral/com.amazon.wisdom/"}, b'{"message": "not authorized"}',
+     "AccessDeniedException", "not authorized"),
+    (400, {}, b'{"__type": "com.amazon.wisdom#ValidationException", "Message": "1 validation error"}', "ValidationException", "1 validation error"),
+    (502, {}, b"<html>Bad gateway</html>", "HTTP 502", "<html>Bad gateway</html>"),
+    (500, {}, b"", "HTTP 500", ""),
+])
+def test_context_setter_says_what_connect_refused_and_why(monkeypatch, status, headers, body, code, message):
+    setter, _ = _signing_setter(monkeypatch, answer=_Answer(status, body, headers))
+
+    with pytest.raises(setter.Refused) as refused:
+        setter.transport("GET", "/assistants/a/aiagents/b")
+
+    assert refused.value.code == code and message in str(refused.value)
+
+
+def test_context_setter_takes_an_answer_that_has_nothing_in_it(monkeypatch):
+    setter, _ = _signing_setter(monkeypatch, answer=_Answer(200, b""))
+
+    assert setter.transport("POST", "/assistants/a/aiagents/b", {}) == {}
+
+
+def test_context_setter_does_not_use_the_sdks_knowledge_of_the_api():
+    """The SDK that Lambda ships does not know the context of an agent, nor
+    whatever Connect adds to agents after it was built."""
+    source = (REPO_ROOT / "connect_pattern" / "assets" / "func_set_agent_context" / "index.py").read_text()
+    code = source.split('"""', 2)[2]
+
+    assert "update_ai_agent" not in code and "get_ai_agent" not in code

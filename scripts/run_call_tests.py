@@ -40,9 +40,12 @@ only how a call ends: the agent says goodbye and the call is ended. Even so,
 Connect now and then hangs up when the customer has what they came for, a
 moment before the agent's goodbye. Such a call says nothing about the
 agents: when a test expects the agent to end the call and Connect ended it
-instead, the test is called again (``--tries``, three by default). What the
-call was about is checked by the script itself, which reads the call as
-``diagnose_call.py`` does and holds ``expect`` against what the agents did:
+instead, the test is called again (``--tries``, three by default). Connect
+can also refuse to place a call, saying that a limit was reached. That says
+nothing about the agents either, and never counts as passed: such a test is
+called again in the same way, when the calls it was started with are over.
+What the call was about is checked by the script itself, which reads the call
+as ``diagnose_call.py`` does and holds ``expect`` against what the agents did:
 
 - ``outcome``        Connect's verdict (checked unless set to false)
 - ``answered_by``    the experiences whose agents answered, in order
@@ -58,6 +61,10 @@ call was about is checked by the script itself, which reads the call as
                      words. The flow says those, so the customer would hear both
 - ``given``          what an agent was told about the caller: {"ChargerDoctor": {"last_call": "E008"}}
                      holds when the session variable ``last_call`` of that agent had "E008" in it
+- ``records``        what Connect gave an agent from its own records about the customer (its
+                     business context): {"CustomerSupport": "Ana García", "FrontDoor": false} holds
+                     when the first agent was given records with that text in them and the second
+                     was given none; true is for any records
 - ``contact_attributes``  what the flows kept on the contact, such as what the person who takes an
                      escalated call is shown: {"escalated_by": "ChargerDoctor", "escalation_summary": true}
                      holds when the first attribute has that text in it and the second has a value
@@ -127,8 +134,10 @@ DEFAULT_OUTCOME = (
 CUSTOMER = {"language": "en-US", "voice": "Joanna", "engine": "NEURAL", "style": "CONCISE", "mood": "NEUTRAL",
             "cooperation": "COOPERATIVE", "background": None}
 EXPECT = {"outcome", "answered_by", "uses", "never_uses", "speaks_before", "says", "never_says", "last_words_once", "given",
-          "contact_attributes", "ended_by", "queued"}
+          "records", "contact_attributes", "ended_by", "queued"}
 ENDED_BY = {"agent": "CONTACT_FLOW_DISCONNECT", "caller": "CUSTOMER_DISCONNECT"}
+# Why a run failed when Connect did not place its call.
+NOT_PLACED = "INITIALIZATION_FAILURE"
 MAX_TURNS = 12
 
 
@@ -168,6 +177,12 @@ def problems_of(test):
     if not isinstance(given, dict) or not all(isinstance(variables, dict) for variables in given.values()):
         problems.append("'expect.given' names experiences, and for each the session variables and what they have in them: "
                         "{\"Orders\": {\"last_call\": \"pizza\"}}")
+
+    records = expect.get("records", {})
+
+    if not isinstance(records, dict) or not all(isinstance(words, (bool, str)) for words in records.values()):
+        problems.append("'expect.records' names experiences, and for each a text the customer's records it was given have in them, "
+                        "true for any records, or false for none: {\"Orders\": \"Ana García\", \"Desk\": false}")
 
     kept = expect.get("contact_attributes", {})
 
@@ -403,6 +418,22 @@ _VARIABLE = re.compile(
 )
 
 
+# Business context in the prompt of a reply, as a trace keeps it: what
+# Connect read from its own records for the agent, each source in a wrapper
+# of its own.
+_RECORDS = re.compile(r"<session_context\b[^>]*>.*?</session_context>", re.DOTALL)
+
+
+def customer_records(span):
+    """What Connect gave an agent from its own records for one of its
+    replies: the customer profile of the contact, for one. None when the
+    prompt of the reply had none."""
+    prompt = "\n".join((part.get("text") or {}).get("value", "") for part in span.get("attributes", {}).get("systemInstructions") or [])
+    records = _RECORDS.search(prompt)
+
+    return records[0] if records else None
+
+
 def given_to(span):
     """What the flow told an agent about the call: its session variables, as
     the prompt of one of its replies had them."""
@@ -437,7 +468,7 @@ def what_happened(spans, names):
     with whether the agent spoke in the reply it used the tool in and the
     last words it gave the tool. Last words are said to the customer, by the
     flow: they are among what was said."""
-    said, tools, given = [], [], {}
+    said, tools, given, records = [], [], {}, {}
 
     for span in spans:
         if span.get("spanName") != "inference":
@@ -448,6 +479,8 @@ def what_happened(spans, names):
         spoke = False
         # As the agent's first reply had them: what it started from.
         given.setdefault(agent, given_to(span))
+        # The records of the first reply that had any: they may be read before each turn.
+        records[agent] = records.get(agent) or customer_records(span)
 
         for message in attributes.get("outputMessages") or []:
             for value in message.get("values", []):
@@ -466,7 +499,7 @@ def what_happened(spans, names):
 
     return {
         "answered_by": [experience_of(name) for name in terminal.who_answered(spans)],
-        "given": given, "said": said, "tools": tools,
+        "given": given, "records": records, "said": said, "tools": tools,
     }
 
 
@@ -474,7 +507,7 @@ def read_call(connect, qconnect, instance_id, records, names_by_assistant):
     """The contact of a run, what its agents did, and what the flows kept on
     the contact (its attributes)."""
     contact_id = contact_of(records)
-    nothing = {"answered_by": [], "given": {}, "said": [], "tools": [], "attributes": {}}
+    nothing = {"answered_by": [], "given": {}, "records": {}, "said": [], "tools": [], "attributes": {}}
 
     if not contact_id:
         return None, nothing
@@ -586,6 +619,20 @@ def checks_of(test, status, records, contact, happened):
                 else f"{agent} was given no {variable}" if theirs is not None else f"{agent} did not answer",
             ))
 
+    for agent, words in (expect.get("records") or {}).items():
+        answered = [name for name in (happened.get("records") or {}) if _same(name, agent)]
+        theirs = (happened.get("records") or {}).get(answered[0]) if answered else None
+        seen = (f"{agent} did not answer" if not answered else f"{agent} was given no records" if theirs is None
+                else f"{agent} was given: {theirs}")
+
+        if words is False:
+            checks.append((f"{agent} is given no records of the customer", bool(answered) and theirs is None, seen))
+        else:
+            checks.append((
+                f"{agent} is given the customer's records" + ("" if words is True else f" with \"{words}\""),
+                theirs is not None and (words is True or words.lower() in theirs.lower()), seen,
+            ))
+
     for name, words in (expect.get("contact_attributes") or {}).items():
         value = (happened.get("attributes") or {}).get(name)
         seen = f"the contact has no {name}" if value is None else f"{name} is empty" if not value.strip() else f"{name} = {value}"
@@ -618,6 +665,20 @@ def hung_up_on(test, result):
         (test.get("expect") or {}).get("ended_by") == "agent" and met
         and (result.get("contact") or {}).get("DisconnectReason") == ENDED_BY["caller"]
     )
+
+
+def not_placed(records):
+    """Why Connect did not place the call of a run, or None when it did. It
+    can refuse a call ("limit reached"): the run then fails without a
+    contact, which says nothing about the agents."""
+    for record in records:
+        body = record.get("Record")
+        reason = body.get("CompletionReason") if isinstance(body, dict) else None
+
+        if isinstance(reason, dict) and NOT_PLACED in (reason.get("FailureReasons") or []):
+            return reason.get("Message") or NOT_PLACED
+
+    return None
 
 
 def print_result(test, result):
@@ -752,7 +813,18 @@ def run_tests(arguments, session=None):
                         result["error"] = failed
                         result["passed"] = False
 
-                if hung_up_on(test, result):
+                refused = not_placed(result.get("records", []))
+
+                if refused:
+                    # There was no call: no check says anything, and a test without checks has not passed either.
+                    result.update(passed=False, checks=[])
+
+                    if result["calls"] < arguments.tries:
+                        report.line(f"{test['id']}: Connect did not place the call ({refused}). It is called again.")
+                        waiting.append(test)
+                    else:
+                        result["error"] = f"Connect did not place the call, {result['calls']} times out of {result['calls']}: {refused}"
+                elif hung_up_on(test, result):
                     if result["calls"] < arguments.tries:
                         report.line(f"{test['id']}: Connect hung up before the call was over. It is called again.")
                         waiting.append(test)
@@ -779,7 +851,8 @@ def parse_arguments(argv=None):
     parser.add_argument("--at-once", type=int, default=3, choices=range(1, 6), metavar="1-5",
                         help="how many calls are placed at the same time (default: %(default)s)")
     parser.add_argument("--tries", type=int, default=3, choices=range(1, 6), metavar="1-5",
-                        help="how many times a test is called when Connect hangs up before the call is over (default: %(default)s)")
+                        help="how many times a test is called when Connect hangs up before the call is over, or does not place it "
+                             "(default: %(default)s)")
     parser.add_argument("--keep", action="store_true", help="leave the test cases in the instance")
     parser.add_argument("--region", default="us-east-1")
     parser.add_argument("--instance", default=diagnosis.DEFAULT_INSTANCE_ALIAS,
