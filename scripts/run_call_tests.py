@@ -56,7 +56,9 @@ as ``diagnose_call.py`` does and holds ``expect`` against what the agents did:
                      words the agent gave it, which the flow says
 - ``says``           words an agent said or gave a tool as its last words (as it wrote them,
                      not as they were heard)
-- ``never_says``     words no agent said
+- ``never_says``     words no agent said. Both take a list, which is about every agent of the
+                     call, or the agents by name: {"CustomerSupport": ["Navarro"]} is about what
+                     that agent said, whatever the others did
 - ``last_words_once`` true: no agent spoke in the reply in which it gave a tool its last
                      words. The flow says those, so the customer would hear both
 - ``given``          what an agent was told about the caller: {"ChargerDoctor": {"last_call": "E008"}}
@@ -171,6 +173,16 @@ def problems_of(test):
 
     if expect.get("ended_by") not in (None, *ENDED_BY):
         problems.append("'expect.ended_by' is \"agent\" or \"caller\"")
+
+    def a_list_of_words(value):
+        return isinstance(value, list) and all(isinstance(one, str) and one.strip() for one in value)
+
+    for key in ("says", "never_says"):
+        words = expect.get(key, [])
+
+        if not (a_list_of_words(words) or isinstance(words, dict) and all(a_list_of_words(some) for some in words.values())):
+            problems.append(f"'expect.{key}' is a list of words, or names experiences with a list of words each: "
+                            "[\"Ana\"] or {\"Orders\": [\"Ana\"]}")
 
     given = expect.get("given", {})
 
@@ -555,12 +567,27 @@ def outcome_of(records):
     return False, None
 
 
+def _words(wanted):
+    """What ``says`` or ``never_says`` asks for, as (agent, words): a list is
+    about every agent of the call (agent None), {agent: [words]} about one."""
+    if isinstance(wanted, dict):
+        return [(agent, words) for agent, several in wanted.items() for words in several]
+
+    return [(None, words) for words in wanted or []]
+
+
 def checks_of(test, status, records, contact, happened):
     """Every check of a test as (what was checked, whether it holds, what was seen)."""
     expect = test.get("expect") or {}
     used = [tool["tool"] for tool in happened["tools"]]
-    said = " \n ".join(line["text"] for line in happened["said"]).lower()
     checks = []
+
+    def said_by(agent=None):
+        """What an agent said, or what all of them did, in small letters."""
+        return " \n ".join(line["text"] for line in happened["said"] if agent is None or _same(line.get("agent"), agent)).lower()
+
+    def answered(agent):
+        return any(_same(agent, name) for name in happened["answered_by"])
 
     if expect.get("outcome", True):
         met, actual = outcome_of(records)
@@ -601,11 +628,14 @@ def checks_of(test, status, records, contact, happened):
             "; ".join(twice) + ": the customer heard both" if twice else "no agent spoke in a reply in which it gave a tool its last words",
         ))
 
-    for words in expect.get("says", []):
-        checks.append((f"says \"{words}\"", words.lower() in said, "an agent said it" if words.lower() in said else "no agent said it"))
-
-    for words in expect.get("never_says", []):
-        checks.append((f"never says \"{words}\"", words.lower() not in said, "an agent said it" if words.lower() in said else "no agent said it"))
+    for key, wanted in (("says", True), ("never_says", False)):
+        for agent, words in _words(expect.get(key)):
+            heard = words.lower() in said_by(agent)
+            checks.append((
+                f"{f'{agent} ' if agent else ''}{'says' if wanted else 'never says'} \"{words}\"", heard is wanted,
+                f"{agent or 'an agent'} said it" if heard else f"{agent} did not answer" if agent and not answered(agent)
+                else f"{agent} did not say it" if agent else "no agent said it",
+            ))
 
     for agent, variables in (expect.get("given") or {}).items():
         theirs = next((values for name, values in (happened.get("given") or {}).items() if _same(name, agent)), None)

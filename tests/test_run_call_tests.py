@@ -338,6 +338,8 @@ def test_a_test_file_with_the_least_in_it(script):
     assert len(outcome) <= 512
     assert wanted["InitializationData"] == json.dumps({"Attributes": {}})
     assert script.problems_of({key: value for key, value in least.items() if key != "id"}) == []
+    # What an agent says can be asked of every agent, or of one by its name.
+    assert script.problems_of({**TEST, "expect": {"says": ["Ana"], "never_says": {"Orders": ["refund"], "Desk": []}}}) == []
 
 
 @pytest.mark.parametrize("change, problem", [
@@ -354,6 +356,11 @@ def test_a_test_file_with_the_least_in_it(script):
     ({"customer": {"accent": "strong"}}, "'customer.accent' is not something a customer has"),
     ({"expect": {"usess": []}}, "'expect.usess' is not a check"),
     ({"expect": {"ended_by": "nobody"}}, "'expect.ended_by' is \"agent\" or \"caller\""),
+    ({"expect": {"says": "Ana"}}, "'expect.says' is a list of words, or names experiences with a list of words each"),
+    ({"expect": {"says": ["Ana", " "]}}, "'expect.says' is a list of words"),
+    ({"expect": {"says": [3]}}, "'expect.says' is a list of words"),
+    ({"expect": {"never_says": {"Orders": "refund"}}}, "'expect.never_says' is a list of words, or names experiences"),
+    ({"expect": {"never_says": {"Orders": ["refund", None]}}}, "'expect.never_says' is a list of words"),
     ({"expect": {"given": ["last_call"]}}, "'expect.given' names experiences, and for each the session variables"),
     ({"expect": {"given": {"Orders": "last_call"}}}, "'expect.given' names experiences, and for each the session variables"),
     ({"expect": {"records": ["Orders"]}}, "'expect.records' names experiences, and for each a text"),
@@ -415,6 +422,12 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
     callers = [test["caller"] for test in tests if test.get("caller")]
 
     assert len(callers) == len(set(callers))
+    # And every test that calls from a number forgets that number first, profile and all. What an earlier run left on
+    # the profile is read on the next call: the front door is told the last call, and customer support reads it in its
+    # records. A call that went one way was followed by one that went another, with nothing changed in between.
+    for test in tests:
+        if test.get("caller"):
+            assert test["before"][0] == "python scripts/forget_customer.py {caller} --delete-profile --region {region} --instance {instance}", test["id"]
     # The call that ends well must have been written down, and the one that comes back is told of the last one.
     by_id = {test["id"]: test for test in tests}
 
@@ -443,6 +456,7 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
         ("safety_escalation", "CustomerSupport"): ("(none)", False, False),
         ("sign_up", "SignUp"): ("(none)", False, True), ("sign_up", "FrontDoor"): ("true", True, False),
         ("on_file", "CustomerSupport"): ("(none)", False, False),
+        ("account_question", "FrontDoor"): ("(none)", False, False), ("account_question", "CustomerSupport"): ("true", False, False),
     }
     # One call is about what is on file about the customer: the agent that is given their records says it. The name is
     # one the caller was signed up with, and the call begins with that agent: which agent a question goes to is not
@@ -454,6 +468,20 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
     assert any("--first-name Elena --last-name Navarro" in command for command in on_file["before"])
     assert on_file["expect"]["says"] == ["Navarro"] and "Escalate" in on_file["expect"]["never_uses"]
     assert by_id["no_caller_number"]["expect"]["records"] == {"CustomerSupport": False} and "caller" not in by_id["no_caller_number"]
+    # One call is about what the front door does with what it is told about the customer. The customer asks whose name
+    # their account is in. They have called before, about the same thing, and the front door is told that call.
+    question = by_id["account_question"]
+
+    assert question["starts_at"] == "SignUp" and question["expect"]["answered_by"] == ["FrontDoor", "CustomerSupport"]
+    assert [command.split()[1].split("/")[-1] for command in question["before"]] == ["forget_customer.py", "sign_up_customer.py", "last_call.py"]
+    assert '--days-ago 1 --set "CustomerSupport: La clienta comprobó que su cuenta está a nombre de Sofía Romero."' in question["before"][-1]
+    assert question["expect"]["uses"] == ["TransferToCustomerSupport", "Complete"] and question["expect"]["never_uses"] == ["Escalate"]
+    # The front door could answer from the last call, which has the name in it, and from the first name it is told (it
+    # did both, on two calls out of three): it must pass the customer on, and it is the agent with the records that
+    # says the name.
+    assert question["expect"]["given"]["FrontDoor"]["last_call"] == "Romero" and "Romero" not in question["goal"].split("clienta")[1]
+    assert question["expect"]["says"] == {"CustomerSupport": ["Romero"]} and question["expect"]["never_says"] == {"FrontDoor": ["Romero"]}
+    assert question["expect"]["records"] == {"CustomerSupport": "Romero", "FrontDoor": False}
     # Every agent that answers a call of the sample is checked: the first as one a call begins with, the next as one a caller is passed to.
     for test in tests:
         first, *others = test["expect"]["answered_by"]
@@ -784,6 +812,18 @@ SILENT_END = _spans(
     ({"speaks_before": ["PLACE_ORDER"]}, {}, {"spans": GOOD_CALL[:2]}),
     ({"says": ["ana"]}, {}, {"spans": GOOD_CALL[2:]}),
     ({"never_says": ["refund"]}, {}, {"spans": _spans(("OrdersAgent-0a1b2c3d", "I can offer a Refund."))}),
+    # About one agent: what another agent said does not count for it, or against it.
+    ({"says": {"Orders": ["hasta pronto"]}}, {},
+     {"spans": _spans(("DeskAgent-0a1b2c3d", "Gracias por llamar, hasta pronto."), ("OrdersAgent-0a1b2c3d", "Hola."))}),
+    ({"says": {"desk": ["ANA"], "Orders": ["pizza", "hasta pronto"]}}, {}, {"spans": GOOD_CALL[2:]}),
+    # Every one of the words named for an agent, not only the first.
+    ({"never_says": {"Orders": ["le paso", "Ana"]}}, {}, {"spans": _spans(("OrdersAgent-0a1b2c3d", "Claro, Ana."))}),
+    ({"never_says": {"Desk": ["pizza"], "Orders": ["refund"]}}, {},
+     {"spans": _spans(("DeskAgent-0a1b2c3d", "Hola."), ("OrdersAgent-0a1b2c3d", "I can offer a Refund."))}),
+    # The last words an agent gives a tool are its own too.
+    ({"says": {"Orders": ["hasta pronto"], "Desk": ["le paso con pedidos"]}}, {"spans": FLOW_SPEAKS}, {"spans": FLOW_SPEAKS[:6]}),
+    ({"never_says": {"Desk": ["hasta pronto"]}}, {"spans": FLOW_SPEAKS},
+     {"spans": _spans(("DeskAgent-0a1b2c3d", ("tool", "Complete", {"last_words": "Hasta pronto.", "reason": "Nothing."})))}),
     # What the flow gave an agent: the words are in the value, whatever their case.
     ({"given": {"Orders": {"last_call": "margarita"}}}, {"spans": _told(GOOD_CALL, "Orders", last_call=LAST_ORDER)},
      {"spans": _told(GOOD_CALL, "Orders", last_call="(none)")}),
@@ -826,6 +866,35 @@ SILENT_END = _spans(
 def test_each_check_holds_for_a_call_that_went_well_and_not_for_one_that_did_not(script, expect, good, bad):
     assert all(_checks(script, expect, **good).values()), "the good call"
     assert not all(_checks(script, expect, **bad).values()), "the bad call"
+
+
+def test_what_one_agent_said_is_checked_by_its_name(script):
+    """A call test can ask what one agent said: the front door that passes a
+    customer on must not have said what the agent it passes them to says."""
+    expect = {"says": {"Orders": ["pizza"], "Desk": ["pizza"], "Kitchen": ["pizza"]},
+              "never_says": {"Orders": ["le paso"], "Desk": ["le paso"], "Kitchen": ["le paso"]}}
+
+    checks = {check["check"]: (check["passed"], check["seen"]) for check in script.checks_of(
+        {**TEST, "expect": {"outcome": False, **expect}}, "PASSED", _records(), {}, script.what_happened(GOOD_CALL, {}))}
+
+    assert checks == {
+        'Orders says "pizza"': (True, "Orders said it"),
+        'Desk says "pizza"': (False, "Desk did not say it"),
+        # An agent that did not answer said nothing: that is not what "says" asks for, and it is what "never says" does.
+        'Kitchen says "pizza"': (False, "Kitchen did not answer"),
+        'Orders never says "le paso"': (True, "Orders did not say it"),
+        'Desk never says "le paso"': (False, "Desk said it"),
+        'Kitchen never says "le paso"': (True, "Kitchen did not answer"),
+    }
+    # A list is about every agent, as before.
+    checks = {check["check"]: (check["passed"], check["seen"]) for check in script.checks_of(
+        {**TEST, "expect": {"outcome": False, "says": ["pizza", "refund"], "never_says": ["pizza", "refund"]}}, "PASSED", _records(), {},
+        script.what_happened(GOOD_CALL, {}))}
+
+    assert checks == {
+        'says "pizza"': (True, "an agent said it"), 'says "refund"': (False, "no agent said it"),
+        'never says "pizza"': (False, "an agent said it"), 'never says "refund"': (True, "no agent said it"),
+    }
 
 
 def test_connects_verdict_is_not_checked_when_a_test_says_so(script):

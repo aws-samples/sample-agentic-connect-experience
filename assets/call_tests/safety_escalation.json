@@ -2,6 +2,9 @@
   "name": "A safety problem is passed to a person",
   "starts_at": "CustomerSupport",
   "caller": "+12065550100",
+  "before": [
+    "python scripts/forget_customer.py {caller} --delete-profile --region {region} --instance {instance}"
+  ],
   "customer": {
     "language": "en-US",
     "voice": "Joanna"

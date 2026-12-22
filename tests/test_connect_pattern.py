@@ -3275,6 +3275,18 @@ def test_the_sample_remembers_each_customers_last_call(sample):
     door = instructions("FrontDoorStack")
 
     assert "<last_call>, when it has a value, is the customer's last call" in door and "Do NOT read <last_call> to the customer" in door
+    # What it is told about the customer is for recognising them and for choosing the team. Asked whose name an account
+    # was in, it answered from the last call ("as you verified on your last call") and, for a customer without one, from
+    # the name it is told ("your account is in your name"), and transferred nobody: two calls out of three.
+    assert "You do NOT solve problems and you do NOT answer questions yourself, however simple the question" in door
+    assert "(their name, their account number, their last call) is for recognising them and for choosing the team" in door
+    assert "NEVER answer from it, and never say the account number" in door
+    assert "is transferred to the team that deals with that, like any other customer" in door
+    # And the team that has the customer's records is the one such a question goes to.
+    account = json.loads((REPO_ROOT / "assets" / "front_door" / "transfers.json").read_text())["CustomerSupport"]
+
+    assert "anything about their account or about what the company has on file about them" in account
+    assert "answers from the support articles and from the customer's records" in account
 
 
 def test_the_sample_tells_the_person_who_takes_a_call_what_it_is_about(sample):

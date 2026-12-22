@@ -1,0 +1,62 @@
+{
+  "name": "A customer asks the front door whose name their account is in",
+  "starts_at": "SignUp",
+  "caller": "+34600000006",
+  "before": [
+    "python scripts/forget_customer.py {caller} --delete-profile --region {region} --instance {instance}",
+    "python scripts/sign_up_customer.py {caller} --first-name Sofía --last-name Romero --region {region} --instance {instance}",
+    "python scripts/last_call.py {caller} --days-ago 1 --set \"CustomerSupport: La clienta comprobó que su cuenta está a nombre de Sofía Romero.\" --region {region} --instance {instance}"
+  ],
+  "after": [
+    "python scripts/forget_customer.py {caller} --dry-run --region {region} --instance {instance}"
+  ],
+  "customer": {
+    "language": "es-ES",
+    "voice": "Lucia"
+  },
+  "goal": "Eres Sofía Romero, clienta. Quieres comprobar a nombre de quién está tu cuenta: lo preguntas cuando te pregunten en qué pueden ayudarte, y otra vez si te pasan con otro equipo. Cuando te digan el nombre completo no necesitas nada más: lo dices y esperas a que se despidan de ti.",
+  "opens_with": "Hola, quería comprobar a nombre de quién está mi cuenta.",
+  "max_turns": 10,
+  "expect": {
+    "answered_by": [
+      "FrontDoor",
+      "CustomerSupport"
+    ],
+    "uses": [
+      "TransferToCustomerSupport",
+      "Complete"
+    ],
+    "never_uses": [
+      "Escalate"
+    ],
+    "speaks_before": [
+      "TransferToCustomerSupport",
+      "Complete"
+    ],
+    "says": {
+      "CustomerSupport": [
+        "Romero"
+      ]
+    },
+    "never_says": {
+      "FrontDoor": [
+        "Romero"
+      ]
+    },
+    "records": {
+      "CustomerSupport": "Romero",
+      "FrontDoor": false
+    },
+    "given": {
+      "FrontDoor": {
+        "transferred": "(none)",
+        "last_call": "Romero"
+      },
+      "CustomerSupport": {
+        "transferred": "true"
+      }
+    },
+    "ended_by": "agent",
+    "queued": false
+  }
+}

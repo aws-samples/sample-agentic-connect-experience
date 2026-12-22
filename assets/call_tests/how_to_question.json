@@ -2,6 +2,9 @@
   "name": "A caller asks how to do something",
   "starts_at": "FrontDoor",
   "caller": "+34600000002",
+  "before": [
+    "python scripts/forget_customer.py {caller} --delete-profile --region {region} --instance {instance}"
+  ],
   "customer": {
     "language": "es-ES",
     "voice": "Lucia"
