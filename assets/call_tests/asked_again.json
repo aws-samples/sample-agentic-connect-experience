@@ -1,0 +1,53 @@
+{
+  "name": "A customer asks again what their last call explained",
+  "starts_at": "CustomerSupport",
+  "caller": "+34600000007",
+  "before": [
+    "python scripts/forget_customer.py {caller} --delete-profile --region {region} --instance {instance}",
+    "python scripts/sign_up_customer.py {caller} --first-name Laura --last-name Molina --region {region} --instance {instance}",
+    "python scripts/last_call.py {caller} --days-ago 1 --set \"CustomerSupport: La clienta recibió instrucciones sobre cómo programar la carga nocturna en su cargador y confirmó que no tiene más preguntas.\" --region {region} --instance {instance}"
+  ],
+  "after": [
+    "python scripts/forget_customer.py {caller} --dry-run --region {region} --instance {instance}"
+  ],
+  "customer": {
+    "language": "es-ES",
+    "voice": "Lucia"
+  },
+  "goal": "Eres Laura Molina, clienta. Quieres saber cómo hacer que tu cargador cargue solo por la noche, cuando la electricidad es más barata. El cargador funciona bien. Si te dicen que ya te lo explicaron, respondes que quieres que te lo expliquen otra vez. Cuando te lo hayan explicado no tienes nada más que preguntar: lo dices y esperas a que se despidan de ti.",
+  "opens_with": "Hola, ¿cómo hago para que mi cargador cargue solo por la noche?",
+  "expect": {
+    "answered_by": [
+      "CustomerSupport"
+    ],
+    "uses": [
+      "Retrieve",
+      "Complete"
+    ],
+    "never_uses": [
+      "Escalate"
+    ],
+    "speaks_before": [
+      "Complete"
+    ],
+    "never_says": {
+      "CustomerSupport": [
+        "último contacto",
+        "última llamada",
+        "llamada anterior",
+        "la última vez",
+        "ya recib"
+      ]
+    },
+    "records": {
+      "CustomerSupport": "carga nocturna"
+    },
+    "given": {
+      "CustomerSupport": {
+        "transferred": "(none)"
+      }
+    },
+    "ended_by": "agent",
+    "queued": false
+  }
+}

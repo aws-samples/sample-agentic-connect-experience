@@ -4044,3 +4044,36 @@ def test_the_sample_gives_customer_support_the_customers_records(sample):
     (rule,) = [line for line in rules.splitlines() if "<business_context>" in line]
 
     assert rule.startswith("10. ") and '"RETRIEVE"' in rule and "Never say the phone number or the profile ID" in rule
+    # The records have the customer's last call in them, which this agent was not told before it had records. It told a
+    # customer that their question had been answered on that call, and asked whether there was anything else.
+    assert rule.endswith("Do NOT bring up the customer's last call unless they ask about it: a question that the last call already "
+                         "answered is answered again like any other (rule 2).")
+
+
+def test_the_sample_customer_support_passes_a_safety_fault_on_and_does_not_troubleshoot_it(sample):
+    """The support articles have diagnostic steps for a ground fault, and the
+    agent answers from the articles: it walked customers whose charger
+    reported a safety fault through those steps, and ended the call (seen
+    on six calls out of six, with this prompt and with the one before it).
+    Its safety rule now says what is not the agent's to do: eight calls out
+    of eight were passed to a person in the reply that answered them."""
+    yaml = pytest.importorskip("yaml")
+    _, templates = sample
+    (prompt,) = templates["CustomerSupportStack"].find_resources("AWS::Wisdom::AIPrompt").values()
+    system = yaml.safe_load(prompt["Properties"]["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"])["system"]
+    rules = system[system.index("<instructions>"):system.index("</instructions>")].splitlines()
+    (safety,) = [line for line in rules if line.startswith("6. ")]
+
+    assert safety.startswith("6. Keep the tone calm and reassuring. If the customer reports or the retrieved content indicates an immediate safety concern (")
+    assert 'advise the customer to stop using the charger and use the "Escalate" tool to transfer to a human agent, in the same reply' in safety
+    assert "A safety concern is NOT yours to troubleshoot, also when the retrieved content has steps for it" in safety
+    assert "do NOT ask the customer for an error code, do NOT give them steps to try, and do NOT wait to see whether it clears" in safety
+    # It comes before the rules that have the agent answer from the articles and go on with the conversation.
+    assert safety.endswith("This rule comes before rules 3, 4, 5 and 9.")
+    assert [line.split(". ")[0] for line in rules if line[:1].isdigit()] == [str(number) for number in range(1, 11)]
+    # The rule names a safety concern in the words the articles use for one.
+    assert "or anything the retrieved content calls a safety fault or safety-critical" in safety
+    articles = REPO_ROOT / "assets" / "customer_support" / "docs"
+    assert "Pulsing red: safety fault, such as ground fault" in (articles / "led-status-indicators.txt").read_text()
+    ground_fault = (articles / "troubleshoot-ground-fault.txt").read_text()
+    assert "safety-critical condition" in ground_fault and "Steps to diagnose:" in ground_fault

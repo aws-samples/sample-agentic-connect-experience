@@ -457,6 +457,7 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
         ("sign_up", "SignUp"): ("(none)", False, True), ("sign_up", "FrontDoor"): ("true", True, False),
         ("on_file", "CustomerSupport"): ("(none)", False, False),
         ("account_question", "FrontDoor"): ("(none)", False, False), ("account_question", "CustomerSupport"): ("true", False, False),
+        ("asked_again", "CustomerSupport"): ("(none)", False, False),
     }
     # One call is about what is on file about the customer: the agent that is given their records says it. The name is
     # one the caller was signed up with, and the call begins with that agent: which agent a question goes to is not
@@ -482,6 +483,22 @@ def test_the_call_tests_of_the_sample_can_be_run(script):
     assert question["expect"]["given"]["FrontDoor"]["last_call"] == "Romero" and "Romero" not in question["goal"].split("clienta")[1]
     assert question["expect"]["says"] == {"CustomerSupport": ["Romero"]} and question["expect"]["never_says"] == {"FrontDoor": ["Romero"]}
     assert question["expect"]["records"] == {"CustomerSupport": "Romero", "FrontDoor": False}
+    # And one is about what customer support does with the last call it reads in the customer's records. The customer
+    # asks what that call explained. It told such a customer that they had been given instructions already, and asked
+    # whether anything was unclear: it has to look the answer up, and leave the last call alone.
+    again = by_id["asked_again"]
+
+    assert again["starts_at"] == "CustomerSupport" and again["expect"]["answered_by"] == ["CustomerSupport"]
+    assert [command.split()[1].split("/")[-1] for command in again["before"]] == ["forget_customer.py", "sign_up_customer.py", "last_call.py"]
+    assert ('--days-ago 1 --set "CustomerSupport: La clienta recibió instrucciones sobre cómo programar la carga nocturna en su cargador '
+            'y confirmó que no tiene más preguntas."') in again["before"][-1]
+    assert again["expect"]["uses"] == ["Retrieve", "Complete"] and again["expect"]["never_uses"] == ["Escalate"]
+    assert list(again["expect"]["never_says"]) == ["CustomerSupport"] and "says" not in again["expect"]
+    assert {"última llamada", "último contacto", "ya recib"} <= set(again["expect"]["never_says"]["CustomerSupport"])
+    # The agent reads that call in the records, and the customer does not say that they asked before: only an agent
+    # that read it can bring it up. The question is the one of the customer who has not called before.
+    assert again["expect"]["records"] == {"CustomerSupport": "carga nocturna"}
+    assert "ayer" not in again["goal"] and "otra vez" in again["goal"] and again["opens_with"] == by_id["how_to_question"]["opens_with"]
     # Every agent that answers a call of the sample is checked: the first as one a call begins with, the next as one a caller is passed to.
     for test in tests:
         first, *others = test["expect"]["answered_by"]
